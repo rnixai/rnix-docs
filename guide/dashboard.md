@@ -67,6 +67,7 @@ Horizontal timeline showing syscall events for the selected agent (or entire Com
   - Level 3: Full request/response payload
 - **Tool call aggregation (toolAggGroup)**: 3+ consecutive steps with the same tool are folded into a group (`▶`). Press `Enter` on the group header to expand; press again to collapse. `[`/`]` jump between groups.
 - **Cache hit rate column**: each LLM step shows a cache hit % computed with driver-aware semantics (see [LLM Providers](/guide/llm-providers#prompt-caching)).
+- **Per-step LLM details**: the step inspector also shows cache-write tokens, the provider's stop reason (truncation such as `max_tokens` is highlighted), and reasoning tokens when the provider reports them (`Reasoning:` line, observation only).
 - **Dynamic context window**: the timeline header shows the context window size for the current model.
 - **Stall intensity rendering**: stalled steps show visual intensity indicators — color-coded by duration and severity
 - **EXIT severity**: uses authoritative `ExitCode` from the process for exit event coloring
@@ -89,7 +90,9 @@ Press `Enter` on a process in the tree to open the detail panel:
 
 - Full process metadata (PID, UUID, PPID, state, provider, model)
 - Skills loaded and allowed devices
-- Token usage and budget
+- Token usage and budget; context usage is computed from current occupancy, not cumulative spend
+- Lifetime token spend: input, cache read, cache write and output (persisted across resume)
+- Exit reason / suspend reason, and flags such as paused automatic compaction
 - Current step and execution progress
 - MCP mount information
 - **Heartbeat status**: live, stalled, or paused indicator with stall intensity for degraded processes

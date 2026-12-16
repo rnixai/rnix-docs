@@ -85,9 +85,9 @@ Rnix 对工具结果实施每设备的 token 限制，防止单次工具调用�
 
 当工具结果超过其 `MaxResultTokens` 限制时，Rnix 使用二分搜索算法截断内容（正确处理混合 ASCII 和 CJK 文本），并附加截断标记。
 
-**Token 估算**使用双模式算法：ASCII 文本约 3.5 字符/token，CJK/非 ASCII 约 1.5 字符/token。
+**Token 估算**使用双模式算法：ASCII 文本约 3.5 字符/token，CJK/非 ASCII 约 1.5 字符/token。每条消息连同工具调用名称、参数和推理输出一起计入，上下文用量反映的是真正发送的内容。
 
-**上下文压缩**作为 token 计量的第二道防线。当总上下文使用率达到可配置阈值（默认 token 和消息槽均为 80%）时，Rnix 会自动压缩对话历史。详见 [上下文压缩](/zh/reference/syscalls#ctxcompact)。
+**上下文压缩**作为 token 计量的第二道防线。当 token 使用率达到可配置阈值（默认为模型上下文预算的 80%，预算取 `providers.yaml` 中的 `context_window` × 0.9，未配置时为 200k）时，Rnix 会自动压缩对话历史。默认不限制消息条数。压缩会落到阈值以下较远处（约 53%），避免下一步立刻再次触发；收益太小时直接跳过；失败一次后暂停自动压缩，直到手动压缩成功。上下文压力提示的位置不会让提供商的 prompt 缓存失效。详见 [上下文压缩](/zh/reference/syscalls#ctxcompact)。
 
 ---
 

@@ -38,7 +38,7 @@ name: autonomous-analyst
 description: "Self-directed code analysis agent"
 planning: true              # 默认: true — LLM 可选择规划
 models:
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - code-analysis
   - security-scan
@@ -53,6 +53,8 @@ skills:
 - **错误注入**：工具错误以 tool message 注入 LLM 上下文，LLM 可感知并调整策略
 - **熔断机制**：连续 3 次 tool_call/spawn 失败触发自动终止进程（exit code=1）
 - **可恢复错误**：specialize/plan/replan 失败不计入熔断（可恢复逻辑错误）
+- **信息性工具错误**：WebFetch 的语义化失败（404 不存在、401/403 无权限）和提供商超时不计入熔断，agent 遇到 404 改试其他 URL 不会因此受罚
+- **循环检测**：判定循环的前提是**结果重复**，而不只是反复使用同一工具。两条轨道并行：细粒度（动作、工具、输入、结果，默认阈值 30）和粗粒度（动作、工具、结果，忽略输入，默认 60）。达到阈值发 `LoopDetected` 事件，达到 2 倍时以 `loop_detected` 挂起进程。警告不会注入对话。阈值在 agent 中用 `loop_threshold` / `coarse_loop_threshold` 设置，负数禁用对应轨道。结果中含时间戳或随机 ID 时永远不会重复，此时由步数、token、成本和单步超时等限制兜底
 
 ### 使命式指挥
 

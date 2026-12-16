@@ -74,7 +74,7 @@ name: counter
 description: "统计代码行数的智能体"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - line-counter
 ```

@@ -51,7 +51,7 @@ Rnix 的内核接口按多个功能分类组织，共定义 46 个 syscall：
 | `MaxTurns` | `int` | `0` | 最大推理步数（`0` = 使用默认值 `DefaultMaxSteps=10`） |
 | `MaxTokens` | `int64` | `0` | 单进程 token 预算（`0` = 不限制；`>0` = 耗尽时**挂起（suspend）**） |
 | `ContextBudget` | `int` | `0` | 上下文窗口护栏（`0` = 不限制；`>0` = `TokensUsed >= ContextBudget` 时终止） |
-| `CtxSize` | `int` | `0` | 上下文消息槽位上限（`0` = `DefaultCtxSize`） |
+| `CtxSize` | `int` | `0` | 可选的上下文消息条数上限（`0` = 不设上限，即默认值） |
 | `Depth` | `int` | `0` | spawn 递归护栏的进程树深度（`0` = 顶层） |
 | `AllowedTools` | `[]string` | `nil` | 权威工具名白名单；`nil` = 从 `AllowedDevices` 派生 / 无约束 |
 | `StartStep` | `int` | `0` | Resume：从该步开始推理循环（`0` = 从 1 正常开始） |
@@ -237,17 +237,11 @@ for _, p := range procs {
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `size` | `int` | 最大消息数量 |
+| `size` | `int` | 最大消息数量；`<= 0` = 不设上限 |
 
 **返回值：** `(CtxID, error)`
 
-**默认值：** `DefaultCtxSize = 64`
-
-**错误码：**
-
-| 错误码 | 触发条件 |
-|--------|---------|
-| `INTERNAL` | `size <= 0` |
+**默认值：** `0`（不设上限）。0.13 起所有生产路径都分配无上限的上下文，上下文压力按 token 计算而非消息条数。正数 `size`（来自 `ctx_size`）只作运维逃生阀。
 
 **行为：** 分配全局递增的 `CtxID`，创建空的 `Context` 对象（`Messages` 为空切片，`MaxSize` 为指定值）。
 
@@ -405,12 +399,20 @@ err := ctxMgr.CtxFree(cid)
 
 **触发方式：**
 
+自动压缩只由 token 用量触发（消息槽触发方式已于 0.13 移除）：
+
 | 触发类型 | 条件 | 配置字段 |
 |---------|-----------|-------------|
-| `token_threshold` | Token 使用率超过阈值 | `CompactThreshold`（默认：`80.0`%） |
-| `slot_threshold` | 消息槽使用率超过阈值 | `SlotCompactThreshold`（默认：`80.0`%） |
-| `precompact` | 即将到来的工具调用结果没有足够的消息槽 | 自动 |
+| `token_threshold` | Token 使用率超过阈值（刻度 = 模型 `context_window` × 0.9，未配置时为 200k） | `CompactThreshold`（默认：`80.0`%） |
+| `precompact` | 即将到来的工具结果放不下；仅在显式设置了 `ctx_size` 上限时可达 | 自动 |
 | `manual` | 通过 IPC `compact` 方法 | — |
+
+**落点与闸门（自动压缩）：**
+
+- **落在阈值之下**：压缩目标为 `阈值 / 1.5`（默认 80% 时为 53.3%），且至少要释放 `已用 − 目标` 个 token；做不到就什么都不改，避免下一步立刻再次触发。
+- **前置检查**：调用 LLM 之前，若可回收的历史（扣除压缩后会恢复的部分）不到历史的 5%，直接跳过。手动压缩和 resume 时的压缩不受此限制。
+- **请求瘦身**：摘要请求中每条工具输出截断到 600 token，真实上下文不受影响。
+- **失败闩锁**：自动压缩失败一次后，该进程暂停自动压缩（`rnix ps` / IPC 中的 `compact_latched`，并发 `CompactLatch` 事件）。手动压缩成功会重新启用，resume 也会清除。失败事件带 `failure_kind`：`timeout`、`cancelled` 或 `other`。
 
 **行为：**
 
@@ -426,9 +428,8 @@ err := ctxMgr.CtxFree(cid)
 | 字段 | 类型 | 默认值 | 描述 |
 |------|------|--------|------|
 | `CompactThreshold` | `float64` | `80.0` | 触发自动压缩的 token 使用率阈值 |
-| `SlotCompactThreshold` | `float64` | `80.0` | 触发自动压缩的消息槽使用率阈值 |
-| `CompactTimeout` | `duration` | `30s` | 压缩 LLM 调用的超时时间 |
-| `BackpressureThreshold` | `float64` | `70.0` | 向上下文注入背压警告的消息槽使用率阈值 |
+| `CompactTimeout` | `duration` | 派生 | 压缩 LLM 调用的超时。优先级：spawn 选项 > `agent.yaml` 的 `compact_timeout` > 提供商 `timeout_sec` × 4（驱动默认 5 分钟 → 20 分钟，溢出时封顶 20 分钟）> 地板 `30s` |
+| `BackpressureThreshold` | `float64` | `70.0` | Token 使用率（按提供商上报的 prompt tokens）超过该值时，在 system prompt 中加入背压提示 |
 
 **特性标志：** Feature Profile 中的 `compaction: true` 启用自动压缩。
 

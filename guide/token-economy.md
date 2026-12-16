@@ -85,9 +85,9 @@ Rnix implements per-device token limits on tool results, preventing any single t
 
 When a tool result exceeds its `MaxResultTokens` limit, Rnix truncates the content using a binary search algorithm that correctly handles mixed ASCII and CJK text, and appends a truncation marker.
 
-**Token Estimation** uses a dual-mode algorithm: ASCII text at ~3.5 characters per token, CJK/non-ASCII at ~1.5 runes per token.
+**Token Estimation** uses a dual-mode algorithm: ASCII text at ~3.5 characters per token, CJK/non-ASCII at ~1.5 runes per token. Each message is counted including its tool-call names and arguments and its reasoning output, so context usage reflects what is actually sent.
 
-**Context Compaction** complements token metering as a second line of defense. When total context usage reaches configurable thresholds (default 80% for both tokens and message slots), Rnix automatically compacts the conversation history. See [Context Compaction](/reference/syscalls#ctxcompact) for details.
+**Context Compaction** complements token metering as a second line of defense. When token usage reaches a configurable threshold (default 80% of the model's context budget — `context_window` × 0.9 from `providers.yaml`, or 200k when unset), Rnix automatically compacts the conversation history. There is no message-count limit by default. Compaction lands well below the threshold (about 53%) so it does not re-trigger on the next step, skips itself when there is little to gain, and pauses after a failure until a manual compaction succeeds. Context-pressure hints are placed so they do not invalidate the provider's prompt cache. See [Context Compaction](/reference/syscalls#ctxcompact) for details.
 
 ---
 

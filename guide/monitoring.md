@@ -96,7 +96,7 @@ $ rnix daemon status
 [daemon] status: running
 [daemon] pid: 12345
 [daemon] socket: /run/user/1000/rnix/rnix.sock
-[daemon] version: rnix v0.10.0 (commit: abc1234, built: 2026-05-28)
+[daemon] version: rnix v0.15.0 (commit: abc1234, built: 2026-12-16)
 [daemon] uptime: 3h 22m
 [daemon] processes: 5 running, 2 suspended, 12 history
 ```

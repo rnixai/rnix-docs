@@ -55,7 +55,7 @@ Create `compose.yaml` in the project's `.rnix/` directory (i.e. `.rnix/compose.y
 ```yaml
 version: "1.0"
 intent: "Code review workflow"
-model: "deepseek-v4-flash"
+model: "deepseek-flash"
 agents:
   analyzer:
     intent: "Analyze code quality of src/server.go"

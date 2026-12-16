@@ -24,21 +24,23 @@ providers:
     command: agent              # CLI binary name (default: "agent")
 
   - name: ollama
-    driver: openai-compat
+    driver: openai
     base_url: http://localhost:11434/v1
     default_model: llama3
 
   - name: groq
-    driver: openai-compat
+    driver: openai
     base_url: https://api.groq.com/openai/v1
     api_key_env: GROQ_API_KEY
     default_model: llama-3.3-70b-versatile
 
   - name: deepseek
-    driver: openai-compat
-    base_url: https://api.deepseek.com/v1
+    driver: openai
+    base_url: https://api.deepseek.com
     api_key_env: DEEPSEEK_API_KEY
-    default_model: deepseek-chat
+    default_model: deepseek-flash
+    models:
+      deepseek-flash: {context_window: 1000000}
 
   - name: gemini
     driver: gemini
@@ -46,14 +48,15 @@ providers:
     default_model: gemini-2.0-flash
 
   - name: openai
-    driver: openai
+    driver: openai-responses     # Responses API — tools + reasoning on current OpenAI models
     api_key_env: OPENAI_API_KEY
-    default_model: gpt-4o
+    default_model: gpt-5.1
 
   - name: anthropic-api
     driver: anthropic
     api_key_env: ANTHROPIC_API_KEY
-    default_model: claude-sonnet-4-20250514
+    default_model: claude-sonnet-5-5
+    reasoning_effort: high       # thinking_mode left empty → adaptive
 
   - name: qwen
     driver: qwen-cli
@@ -66,12 +69,17 @@ providers:
 |--------|-------------|----------|
 | `claude-cli` | Invokes Claude Code CLI (`claude -p`) | Anthropic Claude |
 | `cursor-cli` | Invokes Cursor CLI (`agent --print`) | Cursor |
-| `openai-compat` | Calls OpenAI-compatible HTTP API endpoint | Ollama, Groq, DeepSeek, any OpenAI-compatible server |
 | `qwen-cli` | Invokes Qwen Code CLI (`qwen --output-format json …`) | Qwen Code |
 | `codex-cli` | Invokes OpenAI Codex CLI | OpenAI Codex |
-| `openai` | Official OpenAI SDK (`github.com/openai/openai-go/v3`) | OpenAI GPT-4, GPT-4o |
+| `openai` | Chat Completions via the official OpenAI SDK (`openai-go/v3`); serves every OpenAI-compatible endpoint | OpenAI, DeepSeek, Ollama, Groq, OpenRouter, GLM |
+| `openai-responses` | OpenAI Responses API (`POST /responses`), stateless, with tools and reasoning replay | Current OpenAI reasoning models |
 | `gemini` | Native Gemini API (`google.golang.org/genai`) | Google Gemini |
-| `anthropic` | Official Anthropic SDK (`anthropic-sdk-go`) | Claude (via API, not CLI) |
+| `anthropic` | Official Anthropic SDK (`anthropic-sdk-go`) | Claude (via API, not CLI); DeepSeek `/anthropic` endpoint |
+| `replay` | Serves scripted responses for deterministic tests | `rnix agtest` (not for production use) |
+
+::: warning `openai-compat` was removed in 0.14
+All OpenAI-compatible endpoints are now served by the unified `openai` driver. Change `driver: openai-compat` to `driver: openai` in existing configurations; `base_url`, `api_key_env` and the model settings stay the same.
+:::
 
 ### CLI Command Alias
 
@@ -119,7 +127,7 @@ claude       cli     healthy   sonnet             -
 cursor       cli     healthy   claude-3.5-sonnet  -
 ollama       http    healthy   llama3             45ms
 groq         http    healthy   llama-3.3-70b      120ms
-deepseek     http    offline   deepseek-chat      timeout
+deepseek     http    offline   deepseek-flash     timeout
 ```
 
 ### Advanced Provider Options
@@ -129,12 +137,18 @@ deepseek     http    offline   deepseek-chat      timeout
 | `mode` | `string` | `"stream"` | Response mode: `"stream"` for SSE streaming, `"call"` for single-shot response |
 | `max_tokens` | `int` | `0` | Maximum output tokens per LLM call; `0` uses the API default |
 | `cost_per_token` | `float64` | `0` | Per-token cost in USD for budget tracking; `0` disables cost tracking |
-| `thinking_budget` | `int` | `0` | Thinking budget in tokens (`gemini`, `anthropic`, and `openai-compat` drivers); `0` disables thinking |
+| `thinking_budget` | `int` | `0` | Legacy thinking budget in tokens (`gemini` ≤2.5, `anthropic` extended thinking on Claude 4.5); `0` disables. Newer models use `reasoning_effort` |
 | `reasoning_effort` | `string` | `""` | Discrete reasoning strength passed through to the provider (see below); empty uses the provider's native default |
 | `extra_args` | `string[]` | `[]` | Additional CLI arguments passed to the binary (`claude-cli`, `qwen-cli`, `codex-cli` only) |
 | `timeout_sec` | `int` | `0` | Per-request timeout in seconds; `0` = driver default (5 min for CLI drivers) |
 | `grace_sec` | `int` | `0` | CLI grace period between `SIGTERM` and `SIGKILL`; `0` = driver default (20s) |
-| `models` | `map` | `{}` | Per-model metadata keyed by model name: `<model>: {context_window: N}`. Used to derive `context_budget` |
+| `max_concurrency` | `int` | `4` | Maximum concurrent in-flight requests to this provider across all processes; negative values are rejected |
+| `max_tokens_field` | `string` | `max_tokens` | `openai` only: write the output cap into `max_tokens` or `max_completion_tokens` (use the latter for OpenAI reasoning models) |
+| `thinking_mode` | `string` | `""` | `anthropic` only: passed through to `thinking.type`. Empty = `adaptive` if an effort is set, `enabled` if a budget is set, otherwise not sent. Reserved `omit` = never send a thinking field |
+| `thinking_display` | `string` | `summarized` | `anthropic` only: `thinking.display` for adaptive/enabled thinking |
+| `thinking_binding` | `string` | `""` | `anthropic` only: `error` enables the strict thinking-block prefix check (see below) |
+| `reasoning_summary` | `string` | `auto` | `openai-responses` only: `reasoning.summary`; reserved `off` = send none |
+| `models` | `map` | `{}` | Per-model metadata keyed by model name: `<model>: {context_window: N}`. Drives context budget, usage display and compaction thresholds |
 
 **Example** — Gemini with thinking budget:
 
@@ -146,16 +160,20 @@ deepseek     http    offline   deepseek-chat      timeout
   thinking_budget: 8192
 ```
 
-**Example** — DeepSeek V4 with extended reasoning:
+**Example** — DeepSeek in thinking mode:
 
 ```yaml
 - name: deepseek-think
-  driver: openai-compat
-  base_url: https://api.deepseek.com/v1
+  driver: openai
+  base_url: https://api.deepseek.com
   api_key_env: DEEPSEEK_API_KEY
-  default_model: deepseek-reasoner
-  thinking_budget: 16384
+  default_model: deepseek-flash
+  reasoning_effort: high
 ```
+
+::: tip DeepSeek model names
+`deepseek-chat` and `deepseek-reasoner` were retired on 2026-07-24. The default model is now `deepseek-flash`. HTTP 402 (insufficient balance) is treated as quota exhaustion.
+:::
 
 ### Reasoning Effort
 
@@ -179,7 +197,7 @@ Newer models from OpenAI, Anthropic, and Gemini express reasoning strength as a 
 Effort is passed through without case normalization. Gemini expects uppercase (`HIGH`), while OpenAI and Anthropic expect lowercase (`high`). An incorrectly-cased value is rejected by the provider, not by Rnix.
 :::
 
-**Driver support** — `openai`, `openai-compat`, `anthropic`, `gemini`, `claude-cli`, and `codex-cli` forward the value to their native surface. `cursor-cli` and `qwen-cli` have no effort parameter; a configured value is ignored with a warning.
+**Driver support** — `openai`, `openai-responses`, `anthropic`, `gemini`, `claude-cli`, and `codex-cli` forward the value to their native surface. `cursor-cli` and `qwen-cli` have no effort parameter; a configured value is ignored with a warning.
 
 **Per-spawn override.** Effort can also be set per process, resolved through a four-tier fallback (highest non-empty wins):
 
@@ -197,7 +215,74 @@ rnix "audit this module for races" --reasoning-effort high
 Once `reasoning_effort` is set on a provider it becomes that provider's effective floor — tiers 1 and 2 can raise or change it, but if nothing else specifies a value, the provider value applies rather than the API's native default.
 :::
 
+::: warning OpenAI Chat Completions and tools
+On GPT-5.4 and later, Chat Completions cannot combine tool calls with a reasoning effort other than `none`. Use the `openai-responses` driver for those models.
+:::
+
 See [Reasoning Effort](/guide/configuration#reasoning-effort) notes in the configuration guide for the relationship with the legacy `thinking_budget`.
+
+### Claude Thinking Modes
+
+With the `anthropic` driver, effort and thinking type are independent settings:
+
+| Setting | Result |
+|---------|--------|
+| `reasoning_effort` set, `thinking_mode` empty | `thinking.type: adaptive` (Claude 5.x) |
+| `thinking_budget` set, `thinking_mode` empty | `thinking.type: enabled` with that budget (Claude 4.5 extended thinking) |
+| `thinking_mode: <value>` | Sent verbatim (`adaptive`, `enabled`, `disabled`, …) |
+| `thinking_mode: omit` | No thinking field at all — only the effort is sent |
+
+`thinking_display` defaults to `summarized`, so reasoning stays visible in the Dashboard. When thinking is on and `max_tokens` is not configured, the driver uses a larger output budget (32000 streaming / 16000 call) so thinking does not truncate the answer.
+
+```yaml
+- name: claude-api
+  driver: anthropic
+  api_key_env: ANTHROPIC_API_KEY
+  default_model: claude-sonnet-5-5
+  reasoning_effort: high
+```
+
+::: warning Claude 4.5 and compatible endpoints
+Claude 4.5 and earlier do not accept `adaptive` and return HTTP 400. If such a provider configures only `reasoning_effort`, set `thinking_mode: enabled` with a `thinking_budget`, or `thinking_mode: omit`.
+:::
+
+### Thinking-Block Prefix Binding (Claude 5.x)
+
+On Claude 5.x, a thinking block's signature is bound to the prompt prefix it was produced with. Rnix rewrites the prefix itself — compaction, clearing old tool output, dynamic system-prompt sections, resume — which would make the API reject old blocks (`The block is bound to a different conversation`) or silently reuse stale reasoning.
+
+- **Proactive**: the kernel fingerprints every request and detects when it is not "previous request + appended messages". When the history contains signed thinking blocks, the `anthropic` driver sends the `thinking-binding-controls` beta header with `drop_block`, so the API drops only the invalidated blocks. This applies when the endpoint supports the control (`api.anthropic.com`, or `thinking_binding: error` configured) and the thinking mode resolves to `adaptive`. Otherwise the request is unchanged.
+- **On error**: if the API still returns the mismatch error, the process latches into recovery mode — every later request asks for `drop_block` (or strips thinking blocks when the mode is not adaptive) — and retries once without spending its retry budget. The latch is persisted across resume.
+- **Strict mode** (optional): `thinking_binding: error` makes every adaptive request ask the API to fail instead of silently degrading, so staleness becomes visible and is then recovered the same way.
+
+Both paths emit `ThinkingBinding` events (`prefix_rewritten`, `drop_block_latched`, `dropped`) visible in `rnix strace`.
+
+### OpenAI Responses Driver
+
+`driver: openai-responses` talks to `POST /responses`:
+
+```yaml
+- name: openai
+  driver: openai-responses
+  api_key_env: OPENAI_API_KEY
+  default_model: gpt-5.1
+  reasoning_effort: high
+  reasoning_summary: auto     # default; "off" sends no summary
+```
+
+- **Stateless** — every request sends `store: false` and the full history. Rnix compacts, clears, resumes and falls back by rewriting history, so server-side state could not keep up.
+- **Tools and reasoning across turns** — reasoning items (including encrypted reasoning) are replayed in their original order. A turn is rebuilt from plain history instead when its tool calls changed, when a different model is requested, or when an archived reasoning item has no encrypted content.
+- **Errors inside a 200 stream** are classified like HTTP errors (rate limit, quota, server overload, context length). A stream that ends without a terminal event counts as incomplete and is retried; partial text is never returned as a success.
+
+### Stop Reasons and Reasoning Tokens
+
+The `anthropic`, `openai`, `openai-responses` and `gemini` drivers record the provider's stop reason (`max_tokens`, `length`, `refusal`, …) for every step; abnormal stops emit an event, so truncation is visible. Reasoning token counts reported by the provider are stored per step (`reasoning_tokens`) and shown in the Dashboard inspector. They are for observation only and are not added to token totals or cost.
+
+### Rate Limits and Quotas
+
+- **Server-declared waits** — when a rate-limit response says when to retry (`Retry-After`), the process waits that long instead of retrying inside the same window.
+- **Quota suspension** — when the provider reports an exhausted quota window, or a wait longer than the in-process retry budget, the process is suspended (`suspend_reason: quota_exhausted`) with its state preserved. If the provider declared when the window resets, the process resumes automatically at that time (`resume_at_ms`); otherwise resume it with `rnix resume`. Supervisors leave quota-suspended children alone.
+- **Concurrency gate** — `max_concurrency` (default 4) caps in-flight requests per provider across all processes, so simultaneous retries do not pile up.
+- **SDK retries** — 429/503/529 responses bypass the SDKs' own retries and go straight to the handling above; 5xx and network errors keep the SDKs' backoff retries.
 
 ### Codex Sandbox Mode
 
@@ -328,7 +413,7 @@ This maps to Anthropic's recommended caching strategy for agentic workloads. No 
 hit_rate = CacheReadInputTokens / (input_tokens + CacheReadInputTokens)
 ```
 
-For `openai-compat` and CLI drivers, the formula is:
+For `openai` (including DeepSeek and other compatible endpoints) and CLI drivers, the formula is:
 
 ```
 hit_rate = cached_tokens / input_tokens   (OpenAI convention: input includes cached)
@@ -342,7 +427,7 @@ See the [Dashboard](/guide/dashboard#tracing-timeline-pane) for how this is surf
 - name: anthropic-api
   driver: anthropic
   api_key_env: ANTHROPIC_API_KEY
-  default_model: claude-sonnet-4-20250514
+  default_model: claude-sonnet-5-5
 ```
 
 Set `ANTHROPIC_API_KEY` in your environment or project `.env` file.
@@ -353,7 +438,7 @@ HTTP providers reference API keys via environment variables — keys are never s
 
 ```yaml
 - name: groq
-  driver: openai-compat
+  driver: openai
   api_key_env: GROQ_API_KEY   # Reads $GROQ_API_KEY at runtime
 ```
 

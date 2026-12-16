@@ -32,14 +32,15 @@ rnix init
 Configure the LLM provider in `.rnix/providers.yaml`:
 
 ```yaml
+version: "1"
 default_provider: deepseek
 
 providers:
-  deepseek:
-    driver: openai-compat
-    model: deepseek-v4-flash
-    base_url: https://api.deepseek.com/v1
+  - name: deepseek
+    driver: openai
+    base_url: https://api.deepseek.com
     api_key_env: DEEPSEEK_API_KEY
+    default_model: deepseek-flash
 ```
 
 Create a sample source file for agents to analyze:
@@ -197,7 +198,7 @@ name: summarizer
 description: "An agent that reads code files and generates structured summaries"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - code-summarizer
 ```
@@ -393,7 +394,7 @@ name: summarizer
 description: "An agent that reads code files and generates structured summaries"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - code-summarizer
 ```
@@ -418,7 +419,7 @@ rnix -i "Summarize the code structure of src/server.go" --agent=summarizer
 
 ### Expected Output
 
-The agent reads `src/server.go` and outputs a structured code summary report. The output line will show `deepseek/deepseek-v4-flash` as the provider/model.
+The agent reads `src/server.go` and outputs a structured code summary report. The output line will show `deepseek/deepseek-flash` as the provider/model.
 
 ---
 

@@ -51,7 +51,7 @@ This is not an exhaustive list; for the full definition see `kernel/kernel.go` (
 | `MaxTurns` | `int` | `0` | Maximum reasoning steps (`0` = use default `DefaultMaxSteps=10`) |
 | `MaxTokens` | `int64` | `0` | Per-process token budget (`0` = unlimited; `>0` = **suspend** when exhausted) |
 | `ContextBudget` | `int` | `0` | Context-window guard (`0` = no limit; `>0` = terminate when `TokensUsed >= ContextBudget`) |
-| `CtxSize` | `int` | `0` | Context message slot limit (`0` = `DefaultCtxSize`) |
+| `CtxSize` | `int` | `0` | Optional cap on context message count (`0` = no cap, the default) |
 | `Depth` | `int` | `0` | Process-tree depth for the spawn-recursion guard (`0` = top-level) |
 | `AllowedTools` | `[]string` | `nil` | Authoritative tool-name whitelist; `nil` = derive from `AllowedDevices` / no constraint |
 | `StartStep` | `int` | `0` | Resume: start the reasoning loop from this step (`0` = normal start from 1) |
@@ -237,17 +237,11 @@ Signature: CtxAlloc(size int) (CtxID, error)
 
 | Parameter | Type | Description |
 |------|------|------|
-| `size` | `int` | Maximum number of messages |
+| `size` | `int` | Maximum number of messages; `<= 0` = no cap |
 
 **Return Value:** `(CtxID, error)`
 
-**Default Value:** `DefaultCtxSize = 64`
-
-**Error Codes:**
-
-| Error Code | Trigger Condition |
-|--------|---------|
-| `INTERNAL` | `size <= 0` |
+**Default Value:** `0` (no cap). Since 0.13 every production path allocates an uncapped context; context pressure is measured in tokens, not message count. A positive `size` (from `ctx_size`) is an operational escape hatch.
 
 **Behavior:** Allocates a globally incrementing `CtxID`, creates an empty `Context` object (`Messages` is an empty slice, `MaxSize` is the specified value).
 
@@ -380,7 +374,7 @@ err := ctxMgr.CtxFree(cid)
 
 #### CtxCompact
 
-Compacts the context by summarizing historical messages, freeing token and slot capacity.
+Compacts the context by summarizing historical messages, freeing token capacity.
 
 ```
 Signature: Compact(pid PID, instructions string) (CompactResponse, error)
@@ -412,14 +406,20 @@ Signature: Compact(pid PID, instructions string) (CompactResponse, error)
 
 **Triggers:**
 
-Compaction can be triggered in four ways:
+Automatic compaction is driven only by token usage (the message-slot trigger was removed in 0.13):
 
 | Trigger | Condition | Config Field |
 |---------|-----------|-------------|
-| `token_threshold` | Token usage exceeds threshold | `CompactThreshold` (default: `80.0`%) |
-| `slot_threshold` | Message slot usage exceeds threshold | `SlotCompactThreshold` (default: `80.0`%) |
-| `precompact` | Insufficient slots for upcoming tool call results | Automatic |
+| `token_threshold` | Token usage exceeds threshold (scale = model `context_window` × 0.9, or 200k when unset) | `CompactThreshold` (default: `80.0`%) |
+| `precompact` | Not enough room for the upcoming tool results; only reachable when an explicit `ctx_size` cap is set | Automatic |
 | `manual` | Via IPC `compact` method | — |
+
+**Landing point and gates (automatic compaction):**
+
+- **Landing below the threshold** — compaction aims for `threshold / 1.5` (53.3% at the default 80%) and must free at least `used − target` tokens; if it cannot, it changes nothing. This keeps it from re-triggering on the next step.
+- **Pre-check** — before calling the LLM, compaction is skipped when the reclaimable history (minus what will be restored) is under 5% of the history. Manual and resume compactions are not gated.
+- **Smaller requests** — tool outputs in the summarization request are truncated to 600 tokens each; the real context is not modified.
+- **Failure latch** — after one automatic compaction failure, automatic compaction pauses for that process (`compact_latched` in `rnix ps` / IPC, plus a `CompactLatch` event). A successful manual compaction re-enables it; resume clears it. Failure events carry `failure_kind`: `timeout`, `cancelled` or `other`.
 
 **Behavior:**
 
@@ -435,9 +435,8 @@ Compaction can be triggered in four ways:
 | Field | Type | Default | Description |
 |------|------|--------|------|
 | `CompactThreshold` | `float64` | `80.0` | Token usage % to trigger automatic compaction |
-| `SlotCompactThreshold` | `float64` | `80.0` | Message slot usage % to trigger automatic compaction |
-| `CompactTimeout` | `duration` | `30s` | Timeout for the compact LLM call |
-| `BackpressureThreshold` | `float64` | `70.0` | Slot usage % to inject backpressure warning into context |
+| `CompactTimeout` | `duration` | derived | Timeout for the compact LLM call. Priority: spawn option > `agent.yaml` `compact_timeout` > provider `timeout_sec` × 4 (driver default 5 min → 20 min, capped at 20 min on overflow) > `30s` floor |
+| `BackpressureThreshold` | `float64` | `70.0` | Token usage % (based on the provider-reported prompt tokens) above which a backpressure hint is added to the system prompt |
 
 **Feature Flag:** `compaction: true` in the feature profile enables automatic compaction.
 

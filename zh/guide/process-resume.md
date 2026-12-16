@@ -24,6 +24,19 @@ Rnix 通过一等暂停/恢复原语和"Dead 即冻结"的恢复哲学重新定�
 | **Zombie** | 推理结束，等待 reaper | `rnix resume` | `.rnix/data/steps/<uuid>/` |
 | **Dead** | 已回收，从 procTable 移除 | `rnix resume` | `.rnix/data/steps/<uuid>/` |
 
+### 自动挂起
+
+除 SIGPAUSE 外，内核在以下情况会主动挂起进程（原因显示在 `suspend_reason` 中）：
+
+| 原因 | 触发条件 | 恢复方式 |
+|------|---------|---------|
+| `quota_exhausted` | 提供商额度窗口耗尽，或所需等待超过重试预算 | 服务端声明了窗口重置时间时到点自动恢复（`resume_at_ms`）；否则 `rnix resume` |
+| `context_full` | 单步输入超过 `context_budget` | `rnix resume`，继续前会先压缩/清理上下文 |
+| `loop_detected` | 同一动作与结果重复达到循环阈值的 2 倍 | `rnix resume`（可配合 `--new-input` 引导方向） |
+| `budget_exhausted` | `max_tokens` 预算用尽 | `rnix resume` |
+
+Supervisor 不会重启因 `quota_exhausted` 挂起的子进程，而是等待窗口重置，避免重启后立刻再次挂起。
+
 ### SIGPAUSE / SIGRESUME
 
 用于进程暂停和恢复的信号：
@@ -83,7 +96,7 @@ $ rnix daemon status
 
 $ rnix resume abc123-def456
 [kernel] 正在从检查点恢复 UUID abc123（第 10/20 步）...
-[kernel] PID 5 已启动 (deepseek/deepseek-v4-flash) | 从 abc123 恢复
+[kernel] PID 5 已启动 (deepseek/deepseek-flash) | 从 abc123 恢复
 ```
 
 对于 Suspended 进程：使用 `checkpoint.json` 进行完整上下文恢复（最快路径）。  
@@ -96,7 +109,7 @@ $ rnix resume abc123-def456
 ```bash
 $ rnix resume --fork abc123-def456
 [kernel] 正在从 abc123 分叉 → 新 UUID xyz789...
-[kernel] PID 6 已启动 (deepseek/deepseek-v4-flash) | 从 abc123 分叉
+[kernel] PID 6 已启动 (deepseek/deepseek-flash) | 从 abc123 分叉
 ```
 
 Dashboard 显示其谱系：`xyz789（forked from abc123）`。

@@ -38,7 +38,7 @@ name: autonomous-analyst
 description: "Self-directed code analysis agent"
 planning: true              # default: true — LLM can choose to plan
 models:
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - code-analysis
   - security-scan
@@ -53,6 +53,8 @@ skills:
 - **Error injection**: tool errors are injected as tool messages into LLM context, so the LLM can perceive and adjust strategy
 - **Circuit breaker**: 3 consecutive tool_call/spawn failures triggers automatic process termination (exit code=1)
 - **Recoverable errors**: specialize/plan/replan failures do not count toward circuit breaker (recoverable logic errors)
+- **Informational tool errors**: semantic WebFetch failures (404 not-found, 401/403 permission denied) and provider timeouts do not count toward the circuit breaker — an agent that handles a 404 by trying another URL is not penalized
+- **Loop detection**: a loop requires **repeated identical results**, not just repeated use of the same tool. Two tracks run in parallel — fine-grained (action, tool, input, result; default threshold 30) and coarse (action, tool, result, ignoring input; default 60). Reaching the threshold emits a `LoopDetected` event; reaching 2× suspends the process with `loop_detected`. Warnings are not injected into the conversation. Thresholds are set per agent with `loop_threshold` / `coarse_loop_threshold`; a negative value disables a track. Results that contain timestamps or random IDs never repeat, so step, token, cost and step-timeout limits remain the backstop
 
 ### Mission Command
 

@@ -32,14 +32,15 @@ rnix init
 在 `.rnix/providers.yaml` 中配置 LLM 提供商：
 
 ```yaml
+version: "1"
 default_provider: deepseek
 
 providers:
-  deepseek:
-    driver: openai-compat
-    model: deepseek-v4-flash
-    base_url: https://api.deepseek.com/v1
+  - name: deepseek
+    driver: openai
+    base_url: https://api.deepseek.com
     api_key_env: DEEPSEEK_API_KEY
+    default_model: deepseek-flash
 ```
 
 创建示例源码文件供智能体分析：
@@ -197,7 +198,7 @@ name: summarizer
 description: "读取代码文件并生成结构化摘要的智能体"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - code-summarizer
 ```
@@ -393,7 +394,7 @@ name: summarizer
 description: "读取代码文件并生成结构化摘要的智能体"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - code-summarizer
 ```

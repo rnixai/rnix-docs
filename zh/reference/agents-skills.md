@@ -17,7 +17,10 @@
 | `max_tokens` | `int64` | 可选 | 单进程 token 预算（`0` = 不限制） |
 | `max_cost` | `float64` | 可选 | 单进程成本预算（USD，`0` = 不限制） |
 | `context_budget` | `int` | 可选 | 上下文预算（token 数） |
-| `ctx_size` | `int` | 可选 | 上下文消息槽位上限（`0` = 默认） |
+| `ctx_size` | `int` | 可选 | 可选的上下文消息条数上限（`0` = 不设上限，即默认值） |
+| `compact_timeout` | `string` | 可选 | 压缩超时（如 `"3m"`）；未设 = 提供商 `timeout_sec` × 4，不低于 30 秒 |
+| `loop_threshold` | `int` | 可选 | 细粒度循环检测阈值（默认 `30`，2 倍时挂起；负数 = 禁用） |
+| `coarse_loop_threshold` | `int` | 可选 | 粗粒度循环检测阈值（默认 `60`，2 倍时挂起；负数 = 禁用） |
 | `step_timeout` | `string` | 可选 | 单步心跳超时（如 `"10m"`；默认 `"5m"`；`"0"` = 禁用） |
 | `language` | `string` | 可选 | 首选响应语言（如 `Chinese`、`English`） |
 | `project_doc` | `bool` | 可选 | 向系统提示词注入项目根 `AGENTS.md`（未设置 = 启用） |
@@ -29,14 +32,14 @@
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `provider` | `string` | LLM 提供商——引用 `providers.yaml` 中定义的 provider 实例名 |
-| `preferred` | `string` | 首选模型（如 `deepseek-v4-flash`） |
+| `preferred` | `string` | 首选模型（如 `deepseek-flash`） |
 | `fallback` | `string` | 备用模型（如 `deepseek-v4-pro`） |
 | `fallback_provider` | `string` | 跨 provider fallback；为空 = 同 provider |
 | `reasoning_effort` | `string` | Agent 级 reasoning effort 默认值；原样透传（为空 = 沿用驱动快照） |
 
 **模型选择优先级：** CLI `--model` flag > Agent manifest `preferred` > 驱动默认值
 
-**Provider 选择优先级：** CLI `--provider` flag > Agent manifest `models.provider` > 默认 `claude`
+**Provider 选择优先级：** CLI `--provider` flag > Agent manifest `models.provider` > `providers.yaml` 的 `default_provider` > 内置默认 `deepseek`
 
 ### 3.3 instructions.md 格式
 
@@ -114,7 +117,7 @@ name: code-analyst
 description: "分析代码质量、识别潜在问题并提供改进建议的智能体"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
   fallback: deepseek-v4-pro
 skills:
   - code-analysis

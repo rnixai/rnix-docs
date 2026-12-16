@@ -122,12 +122,12 @@ rnix -i "Analyze the code quality of src/server.go"
 Watch the spawn output — it shows which Skills were auto-matched:
 
 ```
-[kernel] spawning PID 1 (deepseek/deepseek-v4-flash)...
+[kernel] spawning PID 1 (deepseek/deepseek-flash)...
 [stem]   intent match: code-analysis (0.92), security-scan (0.45)
 [stem]   selected: [code-analysis]
 [agent]  step 1/10
 ...
-[kernel] PID 1 exited(0) | deepseek/deepseek-v4-flash | tokens: 2,340 | elapsed: 4.2s
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 2,340 | elapsed: 4.2s
 ```
 
 The stem agent analyzed the intent "Analyze the code quality..." and matched it to the `code-analysis` Skill with 92% relevance.

@@ -266,20 +266,20 @@ providers:
     command: agent
 
   - name: groq
-    driver: openai-compat
+    driver: openai
     base_url: https://api.groq.com/openai/v1
     default_model: llama-3.3-70b-versatile
     api_key_env: GROQ_API_KEY
 
   - name: ollama
-    driver: openai-compat
+    driver: openai
     base_url: http://localhost:11434/v1
     default_model: llama3
 
   - name: deepseek
-    driver: openai-compat
-    base_url: https://api.deepseek.com/v1
-    default_model: deepseek-chat
+    driver: openai
+    base_url: https://api.deepseek.com
+    default_model: deepseek-flash
     api_key_env: DEEPSEEK_API_KEY
 ```
 
@@ -290,16 +290,16 @@ providers:
 | `version` | `string` | 配置格式版本（`"1"`） |
 | `default_provider` | `string` | 未指定时的默认提供商（默认：`deepseek`） |
 | `providers[].name` | `string` | 提供商名称，映射到 `/dev/llm/<name>` |
-| `providers[].driver` | `string` | 驱动类型（8 选 1）：`claude-cli`、`cursor-cli`、`qwen-cli`、`codex-cli`、`openai-compat`、`openai`、`gemini`、`anthropic` |
+| `providers[].driver` | `string` | 驱动类型（8 选 1）：`claude-cli`、`cursor-cli`、`qwen-cli`、`codex-cli`、`openai`、`openai-responses`、`gemini`、`anthropic`（另有测试用的 `replay`） |
 | `providers[].command` | `string` | CLI 驱动器的二进制名称覆盖 |
 | `providers[].default_model` | `string` | 默认模型名称 |
-| `providers[].base_url` | `string` | API 基础 URL（用于 `openai-compat` 驱动） |
+| `providers[].base_url` | `string` | API 基础 URL（`openai`、`openai-responses`、`anthropic` 驱动） |
 | `providers[].api_key_env` | `string` | API 密钥的环境变量名 |
 | `providers[].timeout_sec` | `int` | 每请求超时（秒）；`0` = 驱动默认值（CLI 驱动为 5 分钟） |
 | `providers[].grace_sec` | `int` | CLI 在 `SIGTERM` 与 `SIGKILL` 之间的宽限期；`0` = 驱动默认值（20 秒） |
-| `providers[].models` | `map` | 按模型名分键的元数据：`<model>: {context_window: N}`，用于推导 `context_budget`（context_window × 0.9） |
+| `providers[].models` | `map` | 按模型名分键的元数据：`<model>: {context_window: N}`，用于推导 `context_budget`（context_window × 0.9），也是上下文用量和 compact 的 token 刻度。全局和项目级 `providers.yaml` 都会读取 |
 
-更多高级提供商选项（`mode`、`max_tokens`、`cost_per_token`、`thinking_budget`、`reasoning_effort`、`extra_args`、`permission_mode`）见 [LLM 提供商 › 高级提供商选项](/zh/guide/llm-providers#高级提供商选项)。
+更多高级提供商选项（`mode`、`max_tokens`、`cost_per_token`、`max_concurrency`、`thinking_budget`、`thinking_mode`、`thinking_display`、`thinking_binding`、`reasoning_effort`、`reasoning_summary`、`max_tokens_field`、`extra_args`、`permission_mode`、`sandbox_mode`）见 [LLM 提供商 › 高级提供商选项](/zh/guide/llm-providers#高级提供商选项)。
 
 ### 驱动类型
 
@@ -309,14 +309,14 @@ providers:
 | `cursor-cli` | 调用 Cursor CLI（`agent --print`） | Cursor |
 | `qwen-cli` | 调用 Qwen Code CLI | Qwen Code |
 | `codex-cli` | 调用 OpenAI Codex CLI | OpenAI Codex |
-| `openai-compat` | 调用 OpenAI 兼容 HTTP API | Ollama、Groq、DeepSeek 等任意 OpenAI 兼容端点 |
-| `openai` | 官方 OpenAI SDK | OpenAI GPT-4、GPT-4o |
+| `openai` | 通过官方 OpenAI SDK 调用 Chat Completions | OpenAI、DeepSeek、Ollama、Groq、OpenRouter 等任意 OpenAI 兼容端点 |
+| `openai-responses` | OpenAI Responses API | OpenAI 新款推理模型（工具 + 推理） |
 | `gemini` | 原生 Gemini API | Google Gemini |
 | `anthropic` | 官方 Anthropic SDK | Claude（经 API，非 CLI） |
 
 ### 推理强度（Reasoning Effort） {#reasoning-effort}
 
-在提供商上（或按 spawn）设置 `reasoning_effort` 以控制离散的推理强度。该值原样透传给提供商，通过四级兜底解析（按 spawn → agent → 提供商 → 原生默认），并在与旧版 `thinking_budget` 同时设置时优先生效；budget 路径保留，供仍需要它的提供商兜底。详情与大小写注意见 [LLM 提供商 › 推理强度](/zh/guide/llm-providers#reasoning-effort)。
+在提供商上（或按 spawn）设置 `reasoning_effort` 以控制离散的推理强度。该值原样透传给提供商，通过四级兜底解析（按 spawn → agent → 提供商 → 原生默认），Gemini 的强度等级与 `thinking_budget` 互斥（以等级为准）。Anthropic 中两者相互独立：effort 写入 `output_config.effort`，`thinking_mode`（设了 effort 时推导为 `adaptive`）决定思考类型，`thinking_budget` 只用于 Claude 4.5 的 extended thinking。详情与大小写注意见 [LLM 提供商 › 推理强度](/zh/guide/llm-providers#reasoning-effort)。
 
 ### API 密钥管理
 
@@ -401,7 +401,7 @@ supervisors:
       - name: health-monitor
         intent: "Monitor system health and report anomalies"
         agent: monitor
-        model: deepseek-v4-flash
+        model: deepseek-flash
         restart: permanent
 ```
 
@@ -452,7 +452,7 @@ Compose 文件定义基于 DAG 的多 agent 工作流。位于 `.rnix/compose.ya
 ```yaml
 version: "1.0"
 intent: "Code review workflow"
-model: "deepseek-v4-flash"
+model: "deepseek-flash"
 
 agents:
   analyzer:
@@ -518,7 +518,7 @@ name: code-analyst
 description: "Code quality analysis agent"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
   fallback: deepseek-v4-pro
 max_steps: 20
 max_tokens: 50000
@@ -549,7 +549,10 @@ mcp:
 | `models.fallback_provider` | `string` | 否 | 跨提供商回退；空 = 同提供商 |
 | `models.reasoning_effort` | `string` | 否 | agent 级推理强度默认值（透传，不校验/不转换大小写）；空 = 沿用提供商快照 |
 | `context_budget` | `int` | 否 | 单步上下文窗口守卫：单次 LLM 调用允许的最大输入 token 数。超限时进程自暂停（退出码 3, `context_full`），可通过 resume 恢复。`0` = 自动推导为 `context_window × 0.9`；显式设置的值会截断为 `min(budget, context_window)`。 |
-| `ctx_size` | `int` | 否 | 单进程消息历史槽位数（覆盖默认值 256） |
+| `ctx_size` | `int` | 否 | 可选的上下文消息条数上限。未设或 `0` = 不设上限（0.13 起的默认值，上下文压力按 token 计）。属运维逃生阀，resume 后不保留 |
+| `compact_timeout` | `string` | 否 | 上下文压缩超时，如 `"3m"`。未设时取提供商 `timeout_sec` × 4（不低于 30 秒）。不能用来禁用压缩 |
+| `loop_threshold` | `int` | 否 | 动作、输入、结果都相同的步骤重复多少次发循环警告，2 倍时挂起。默认 `30`；负数禁用该轨道 |
+| `coarse_loop_threshold` | `int` | 否 | 忽略输入、动作与结果相同的步骤重复多少次发警告，2 倍时挂起。默认 `60`；负数禁用该轨道 |
 | `max_steps` | `int` | 否 | 最大推理步数。`0` = 使用 `DefaultMaxSteps`（当前为 `0`，即不设步数上限）。 |
 | `max_tokens` | `int` | 否 | 最大总 token 数（0 = 无限制） |
 | `max_cost` | `float64` | 否 | 单进程成本预算（美元，0 = 无限制） |

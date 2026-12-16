@@ -256,20 +256,20 @@ providers:
     command: agent              # CLI binary name (default: "agent")
 
   - name: groq
-    driver: openai-compat
+    driver: openai
     base_url: https://api.groq.com/openai/v1
     default_model: llama-3.3-70b-versatile
     api_key_env: GROQ_API_KEY
 
   - name: ollama
-    driver: openai-compat
+    driver: openai
     base_url: http://localhost:11434/v1
     default_model: llama3
 
   - name: deepseek
-    driver: openai-compat
-    base_url: https://api.deepseek.com/v1
-    default_model: deepseek-chat
+    driver: openai
+    base_url: https://api.deepseek.com
+    default_model: deepseek-flash
     api_key_env: DEEPSEEK_API_KEY
 ```
 
@@ -280,16 +280,16 @@ providers:
 | `version` | `string` | Config format version (`"1"`) |
 | `default_provider` | `string` | Default provider when none specified (default: `deepseek`) |
 | `providers[].name` | `string` | Provider name, maps to `/dev/llm/<name>` |
-| `providers[].driver` | `string` | Driver type (one of 8): `claude-cli`, `cursor-cli`, `qwen-cli`, `codex-cli`, `openai-compat`, `openai`, `gemini`, `anthropic` |
+| `providers[].driver` | `string` | Driver type (one of 8): `claude-cli`, `cursor-cli`, `qwen-cli`, `codex-cli`, `openai`, `openai-responses`, `gemini`, `anthropic` (plus `replay` for tests) |
 | `providers[].command` | `string` | CLI binary name override for CLI drivers |
 | `providers[].default_model` | `string` | Default model name |
-| `providers[].base_url` | `string` | API base URL (for `openai-compat` driver) |
+| `providers[].base_url` | `string` | API base URL (`openai`, `openai-responses`, `anthropic` drivers) |
 | `providers[].api_key_env` | `string` | Environment variable name for API key |
 | `providers[].timeout_sec` | `int` | Per-request timeout in seconds; `0` = driver default (5 min for CLI drivers) |
 | `providers[].grace_sec` | `int` | CLI grace period between `SIGTERM` and `SIGKILL`; `0` = driver default (20s) |
-| `providers[].models` | `map` | Per-model metadata, keyed by model name: `<model>: {context_window: N}`. Used to derive `context_budget` (context_window × 0.9) |
+| `providers[].models` | `map` | Per-model metadata, keyed by model name: `<model>: {context_window: N}`. Used to derive `context_budget` (context_window × 0.9) and the token scale for context usage and compaction. Read from both global and project-level `providers.yaml` |
 
-For the full set of advanced provider options (`mode`, `max_tokens`, `cost_per_token`, `thinking_budget`, `reasoning_effort`, `extra_args`, `permission_mode`), see [LLM Providers › Advanced Provider Options](/guide/llm-providers#advanced-provider-options).
+For the full set of advanced provider options (`mode`, `max_tokens`, `cost_per_token`, `max_concurrency`, `thinking_budget`, `thinking_mode`, `thinking_display`, `thinking_binding`, `reasoning_effort`, `reasoning_summary`, `max_tokens_field`, `extra_args`, `permission_mode`, `sandbox_mode`), see [LLM Providers › Advanced Provider Options](/guide/llm-providers#advanced-provider-options).
 
 ### Driver Types
 
@@ -299,8 +299,8 @@ For the full set of advanced provider options (`mode`, `max_tokens`, `cost_per_t
 | `cursor-cli` | Invokes Cursor CLI (`agent --print`) | Cursor |
 | `qwen-cli` | Invokes Qwen Code CLI | Qwen Code |
 | `codex-cli` | Invokes OpenAI Codex CLI | OpenAI Codex |
-| `openai-compat` | Calls OpenAI-compatible HTTP API | Ollama, Groq, DeepSeek, any OpenAI-compatible endpoint |
-| `openai` | Official OpenAI SDK | OpenAI GPT-4, GPT-4o |
+| `openai` | Chat Completions via the official OpenAI SDK | OpenAI, DeepSeek, Ollama, Groq, OpenRouter, any OpenAI-compatible endpoint |
+| `openai-responses` | OpenAI Responses API | Current OpenAI reasoning models (tools + reasoning) |
 | `gemini` | Native Gemini API | Google Gemini |
 | `anthropic` | Official Anthropic SDK | Claude (via API, not CLI) |
 
@@ -320,7 +320,7 @@ For the full set of advanced provider options (`mode`, `max_tokens`, `cost_per_t
 
 ### Reasoning Effort
 
-Set `reasoning_effort` on a provider (or per spawn) to control discrete reasoning strength. The value is passed through to the provider verbatim. It resolves through a four-tier fallback (per-spawn → agent → provider → native default) and supersedes the legacy `thinking_budget` where both are set; the budget path is retained as a fallback for providers that still require it. See [LLM Providers › Reasoning Effort](/guide/llm-providers#reasoning-effort) for details and the case-sensitivity note.
+Set `reasoning_effort` on a provider (or per spawn) to control discrete reasoning strength. The value is passed through to the provider verbatim. It resolves through a four-tier fallback (per-spawn → agent → provider → native default) For Gemini, an effort level and `thinking_budget` are mutually exclusive (the level wins). For Anthropic they are independent: the effort goes to `output_config.effort`, while `thinking_mode` (derived as `adaptive` when an effort is set) selects the thinking type, and `thinking_budget` only applies to Claude 4.5 extended thinking. See [LLM Providers › Reasoning Effort](/guide/llm-providers#reasoning-effort) for details and the case-sensitivity note.
 
 ### API Key Management
 
@@ -409,7 +409,7 @@ supervisors:
       - name: health-monitor
         intent: "Monitor system health and report anomalies"
         agent: monitor
-        model: deepseek-v4-flash
+        model: deepseek-flash
         restart: permanent
 ```
 
@@ -460,7 +460,7 @@ Compose files define DAG-based multi-agent workflows. Located at `.rnix/compose.
 ```yaml
 version: "1.0"
 intent: "Code review workflow"
-model: "deepseek-v4-flash"
+model: "deepseek-flash"
 
 agents:
   analyzer:
@@ -526,7 +526,7 @@ name: code-analyst
 description: "Code quality analysis agent"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
   fallback: deepseek-v4-pro
 max_steps: 20
 max_tokens: 50000
@@ -557,7 +557,10 @@ mcp:
 | `models.fallback_provider` | `string` | No | Cross-provider fallback; empty = same provider |
 | `models.reasoning_effort` | `string` | No | Agent-level reasoning effort default (passthrough, no validation/case-mapping); empty = defer to provider snapshot |
 | `context_budget` | `int` | No | Per-step context window guard: max input tokens allowed in a single LLM call. When exceeded, the process self-suspends with exit code 3 (`context_full`) and can be resumed. `0` = auto-derive from `context_window × 0.9`; explicitly set values are clamped to `min(budget, context_window)`. |
-| `ctx_size` | `int` | No | Per-process message-history slot count (overrides the default 256) |
+| `ctx_size` | `int` | No | Optional cap on the number of messages in context. Unset or `0` = no cap (the default since 0.13; context pressure is measured in tokens). An operational escape hatch; not carried across resume |
+| `compact_timeout` | `string` | No | Timeout for context compaction, e.g. `"3m"`. Unset = derived from the provider's `timeout_sec` × 4 (minimum 30s). Cannot disable compaction |
+| `loop_threshold` | `int` | No | Repeated identical (action, input, result) steps before a loop warning; suspension at 2×. Default `30`; negative disables this track |
+| `coarse_loop_threshold` | `int` | No | Repeated (action, tool, result) steps ignoring input before a warning; suspension at 2×. Default `60`; negative disables this track |
 | `max_steps` | `int` | No | Maximum reasoning steps. `0` = use `DefaultMaxSteps` (currently `0`, i.e. no step-count limit). |
 | `max_tokens` | `int` | No | Maximum total tokens (0 = unlimited) |
 | `max_cost` | `float64` | No | Per-process cost budget in USD (0 = unlimited) |

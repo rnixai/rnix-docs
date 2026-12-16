@@ -75,7 +75,7 @@ name: counter
 description: "An agent that counts lines of code"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
 skills:
   - line-counter
 ```

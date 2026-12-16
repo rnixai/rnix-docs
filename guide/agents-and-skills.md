@@ -22,7 +22,7 @@ description: "Code quality analysis agent"
 planning: true              # true (default) or false
 models:
   provider: deepseek        # deepseek, claude, cursor, ollama, groq, etc.
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
   fallback: deepseek-v4-pro
 skills:
   - code-analysis

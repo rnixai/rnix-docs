@@ -24,6 +24,19 @@ This design addresses a recurring pain point: daemon crashes, manual kills, or n
 | **Zombie** | Reasoning ended, awaiting reaper | `rnix resume` | `.rnix/data/steps/<uuid>/` |
 | **Dead** | Reaped, removed from procTable | `rnix resume` | `.rnix/data/steps/<uuid>/` |
 
+### Automatic Suspensions
+
+Besides SIGPAUSE, the kernel suspends a process on its own in these cases (the reason is shown as `suspend_reason`):
+
+| Reason | Trigger | How it resumes |
+|--------|---------|----------------|
+| `quota_exhausted` | Provider quota window exhausted, or the required wait exceeds the retry budget | Automatically when the server-declared window resets (`resume_at_ms`); otherwise `rnix resume` |
+| `context_full` | One step's input exceeds `context_budget` | `rnix resume` — the context is compacted/cleared before the loop continues |
+| `loop_detected` | Same action and result repeated 2× the loop threshold | `rnix resume` (consider `--new-input` to steer) |
+| `budget_exhausted` | `max_tokens` budget used up | `rnix resume` |
+
+Supervisors do not restart children suspended by `quota_exhausted`; they wait for the window instead of restarting into an immediate re-suspension.
+
 ### SIGPAUSE / SIGRESUME
 
 Signals for process suspension and resumption:
@@ -83,7 +96,7 @@ $ rnix daemon status
 
 $ rnix resume abc123-def456
 [kernel] resuming UUID abc123 from checkpoint (step 10/20)...
-[kernel] PID 5 spawned (deepseek/deepseek-v4-flash) | resumed from abc123
+[kernel] PID 5 spawned (deepseek/deepseek-flash) | resumed from abc123
 ```
 
 For Suspended processes: uses `checkpoint.json` for full context restoration (fastest path).  
@@ -96,7 +109,7 @@ Creates a new UUID with `origin_uuid` linking back. The original process data is
 ```bash
 $ rnix resume --fork abc123-def456
 [kernel] forking from abc123 → new UUID xyz789...
-[kernel] PID 6 spawned (deepseek/deepseek-v4-flash) | forked from abc123
+[kernel] PID 6 spawned (deepseek/deepseek-flash) | forked from abc123
 ```
 
 Dashboard shows the lineage: `xyz789 (forked from abc123)`.

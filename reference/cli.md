@@ -180,12 +180,16 @@ Includes PPID and Intent columns.
         "intent": "Analyze code",
         "skills": ["code-analysis"],
         "tokens_used": 456,
-        "elapsed_ms": 3200
+        "elapsed_ms": 3200,
+        "provider": "deepseek",
+        "model": "deepseek-flash"
       }
     ]
   }
 }
 ```
+
+Dead and suspended processes additionally carry `suspend_reason` (e.g. `quota_exhausted`, `loop_detected`, `context_full`), `exit_reason`, and `exit_code` (with `exit_code_set: true`), so you can see why a process ended — including asynchronous driver failures such as an exhausted rate limit.
 
 **When No Active Processes:** `No active processes.`
 
@@ -304,7 +308,7 @@ Usage: rnix version
 **Default Output:**
 
 ```
-rnix v0.1.0
+rnix v0.15.0
 commit:  cd9c568
 built:   2026-03-15T07:23:57Z
 ```
@@ -312,13 +316,13 @@ built:   2026-03-15T07:23:57Z
 **Dev Build (no ldflags):**
 
 ```
-rnix v0.1.0-dev
+rnix v0.15.0-dev
 ```
 
 **JSON Output:**
 
 ```json
-{"ok": true, "data": {"version": "0.1.0", "git_commit": "cd9c568", "build_date": "2026-03-15T07:23:57Z"}}
+{"ok": true, "data": {"version": "0.15.0", "git_commit": "cd9c568", "build_date": "2026-03-15T07:23:57Z"}}
 ```
 
 ### 4.7 JSON Response Format
@@ -1068,6 +1072,21 @@ Usage: rnix immune similarity [agent-name]
 Arguments: [agent-name] — Optional agent name (0 or 1 argument)
 ```
 
+**Subcommand: `rnix immune forget [template]`** _(Added in 0.13.0)_
+
+Remove learned threat signatures from the immune threat memory — the corrective handle when a signature was learned from a false positive.
+
+```
+Usage: rnix immune forget [template] [--metric <syscall>] | --all
+```
+
+| Flag | Description |
+|------|-------------|
+| `--metric` | Only remove the signature for one metric (syscall name) |
+| `--all` | Clear the entire threat memory (no template argument needed) |
+
+Threat signatures are stored per project, deduplicated, and expire after `threat_ttl_days` (default 30) with a cap of `max_threats` (default 500).
+
 **Examples:**
 
 ```
@@ -1080,6 +1099,7 @@ Threat Memory: 0 signatures
 
 $ rnix immune resume 42
 $ rnix immune similarity code-analyst
+$ rnix immune forget sa-orchestrator --metric Shutdown
 ```
 
 ### 4.33 rnix config — Configuration Management {#rnix-config}
@@ -1211,7 +1231,7 @@ Arguments: None (cobra.NoArgs)
 
 ### 4.36 rnix doctor — LLM Provider Health Diagnostics {#rnix-doctor}
 
-Run environment health checks across rnix configuration and each configured LLM provider. This is the LLM-provider counterpart to [`rnix check`](#rnix-check) (which focuses on subsystem prerequisites like MCP). It reports cwd, command resolvability, auth mode, and — with `--probe` — a live `"Respond with hello."` probe per provider. Reports a `pass` / `warn` / `fail` status.
+Run environment health checks across rnix configuration and each configured LLM provider. This is the LLM-provider counterpart to [`rnix check`](#rnix-check) (which focuses on subsystem prerequisites like MCP). It reports cwd, command resolvability, auth mode, and — with `--probe` — a live `"Respond with hello."` probe per provider. Reports a `pass` / `warn` / `fail` status. API keys are resolved from the project `.env` files exactly as a spawn resolves them (`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`, then the daemon environment), so keys that live only in `.env` are no longer reported as unset.
 
 ```
 Usage: rnix doctor [--probe] [--provider <name>] [--json]
@@ -1531,6 +1551,7 @@ Single `reasonStep` loop where LLM autonomously selects ActionType each step: to
 | `1` | Error description | Error during reasoning |
 | `2` | `"budget_exhausted"` | Cumulative token budget exceeded (`max_tokens`), self-suspended |
 | `2` | `"max_turns_reached"` | Maximum reasoning turns exceeded, self-suspended |
-| `2` | `"loop_detected"` | Repetitive action loop detected, self-suspended |
+| `2` | `"loop_detected"` | The same action produced the same result repeatedly (2× `loop_threshold`), self-suspended |
+| `2` | `"quota_exhausted"` | Provider quota window exhausted (or required wait exceeds the retry budget); suspended; resumed automatically when the provider declared the reset time, otherwise resume manually |
 | `2` | `"user_suspended"` | User-initiated suspension (SIGPAUSE) |
 | `3` | `"context_full"` | Per-step input tokens exceeded `context_budget`, self-suspended (recoverable via resume) |

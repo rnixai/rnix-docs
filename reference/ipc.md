@@ -98,7 +98,7 @@ There are additional intent / trace / mcp / gc and other operational methods —
 **SpawnRequest:**
 
 ```json
-{"intent": "Analyze code", "agent": "code-analyst", "model": "deepseek-v4-flash", "max_steps": 10}
+{"intent": "Analyze code", "agent": "code-analyst", "model": "deepseek-flash", "max_steps": 10}
 ```
 
 **KillRequest:**
@@ -132,7 +132,7 @@ Resumes a suspended process from its checkpoint. Response: `{"pid": 5, "uuid": "
 **PingResponse:**
 
 ```json
-{"version": "0.10.0"}
+{"version": "0.15.0"}
 ```
 
 The `version` field reflects the running daemon's build version (the value shown here is illustrative).
@@ -228,6 +228,24 @@ The `ProcInfoWire` struct (used for IPC serialization of process info in `list_p
 | `paused_at_ms` | `int64` | `"paused_at_ms,omitempty"` | Unix millisecond timestamp when pause started (0 if not paused) |
 
 These fields enable clients (CLI, dashboard) to display pause state and compute frozen elapsed time without additional round-trips.
+
+### 5.10 ProcInfoWire Accounting and Recovery Fields
+
+Fields added in 0.12–0.15 (all `omitempty`; older daemons omit them and clients read zero values):
+
+| JSON | Type | Description |
+|------|------|-------------|
+| `cum_input_tokens` | `int` | Lifetime input tokens (persisted, restored on resume) |
+| `cum_cached_input_tokens` | `int` | Lifetime cache-read input tokens |
+| `cum_cache_creation_input_tokens` | `int` | Lifetime cache-write input tokens |
+| `cum_output_tokens` | `int` | Lifetime output tokens |
+| `suspend_reason` | `string` | Why the process is suspended, e.g. `quota_exhausted`, `loop_detected`, `context_full` |
+| `resume_at_ms` | `int64` | For a quota suspension: when the server-declared window resets and the process auto-resumes (`0` = manual resume only) |
+| `exit_reason` / `exit_code` / `exit_code_set` | `string` / `int` / `bool` | Why and how a finished process ended |
+| `result_partial` | `bool` | The result is partial (interrupted run); route on this instead of the `[partial]` text prefix |
+| `compact_latched` | `bool` | Automatic compaction is paused after a failure; cleared by a successful manual compaction or resume |
+| `thinking_binding_drop` | `bool` | Claude thinking-block recovery mode is active (persisted across resume) |
+| `usage_provenance` | `string` | Where the token usage came from (provider-reported or estimated) |
 
 ### 5.8 AttachDebug Streaming Protocol Example
 

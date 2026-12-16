@@ -30,7 +30,7 @@ Tests are defined in declarative YAML:
 # tests/code-review.yaml
 name: "Code review test suite"
 agent: "code-analyst"
-model: "deepseek-v4-flash"
+model: "deepseek-flash"
 
 cases:
   - name: "basic-analysis"

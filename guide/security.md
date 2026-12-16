@@ -28,6 +28,8 @@ immune:
 | `deviation_threshold` | `float` | `3.0` | Number of standard deviations to trigger anomaly |
 | `min_samples` | `int` | `5` | Minimum behavior samples before detection begins |
 | `min_migration_similarity` | `float` | `0.5` | Minimum similarity score for capability migration |
+| `threat_ttl_days` | `int` | `30` | Threat signatures older than this are dropped at startup; `0` = never expire |
+| `max_threats` | `int` | `500` | Maximum stored threat signatures (newest kept); `0` = no cap |
 
 ### Operating Modes
 
@@ -69,7 +71,11 @@ In **warn-only mode** (default), the Immune Daemon logs an `AnomalyAlert` and pe
 
 ### Threat Memory (Antibody Memory)
 
-Identified anomalous behavior patterns are recorded in a threat memory library. When the same pattern appears again, it is recognized **immediately** — in enforce mode this means instant suspension; in warn-only mode, an immediate alert.
+Identified anomalous behavior patterns are recorded in a threat memory library, stored per project. A known signature **annotates** an alert (`matches known threat <id>`) but never raises one on its own — every alert must first pass the statistical test against the current run, so a signature learned once cannot keep firing on normal behavior.
+
+An alert requires all three conditions: the count is above `mean + 3σ`, above a minimum floor of 5, and more than 1.5× the largest value seen in the baseline. This avoids the false positives that a pure σ test produces for rare-but-normal syscalls and long runs.
+
+The threat memory is cleaned at startup (duplicates removed, `threat_ttl_days` and `max_threats` applied). To remove a signature learned from a false positive, use `rnix immune forget <template> [--metric <syscall>]`, or `--all` to clear everything. Processes spawned without an agent template are not profiled.
 
 ```bash
 $ rnix immune status

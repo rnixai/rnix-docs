@@ -98,7 +98,7 @@ IPC 通信使用 NDJSON（Newline Delimited JSON）格式，每行一个 JSON �
 **SpawnRequest：**
 
 ```json
-{"intent": "分析代码", "agent": "code-analyst", "model": "deepseek-v4-flash", "max_steps": 10}
+{"intent": "分析代码", "agent": "code-analyst", "model": "deepseek-flash", "max_steps": 10}
 ```
 
 **KillRequest：**
@@ -132,7 +132,7 @@ IPC 通信使用 NDJSON（Newline Delimited JSON）格式，每行一个 JSON �
 **PingResponse：**
 
 ```json
-{"version": "0.10.0"}
+{"version": "0.15.0"}
 ```
 
 `version` 字段反映运行中 daemon 的构建版本号（此处取值仅作示意）。
@@ -243,6 +243,24 @@ Server → Client:  {"type":"eof"}
 | `paused_at_ms` | `int64` | `"paused_at_ms,omitempty"` | 暂停开始的 Unix 毫秒时间戳（未暂停时为 0） |
 
 这些字段使客户端（CLI、Dashboard）能够显示暂停状态并计算冻结的 elapsed 时间，无需额外通信往返。
+
+### 5.10 ProcInfoWire 计量与恢复字段
+
+0.12–0.15 新增的字段（均为 `omitempty`，旧版 daemon 不发送，客户端读到零值）：
+
+| JSON | 类型 | 说明 |
+|------|------|------|
+| `cum_input_tokens` | `int` | 进程生命周期累计输入 token（落盘，resume 后恢复） |
+| `cum_cached_input_tokens` | `int` | 累计缓存读取输入 token |
+| `cum_cache_creation_input_tokens` | `int` | 累计缓存写入输入 token |
+| `cum_output_tokens` | `int` | 累计输出 token |
+| `suspend_reason` | `string` | 挂起原因，如 `quota_exhausted`、`loop_detected`、`context_full` |
+| `resume_at_ms` | `int64` | 额度挂起时，服务端声明的窗口重置时间，到点自动恢复（`0` = 只能手动恢复） |
+| `exit_reason` / `exit_code` / `exit_code_set` | `string` / `int` / `bool` | 已结束进程的结束原因与退出码 |
+| `result_partial` | `bool` | 结果不完整（运行被中断）；请据此判断，不要解析 `[partial]` 文本前缀 |
+| `compact_latched` | `bool` | 自动压缩因失败而暂停；手动压缩成功或 resume 后清除 |
+| `thinking_binding_drop` | `bool` | Claude 思考块恢复模式已开启（resume 后保留） |
+| `usage_provenance` | `string` | token 用量的来源（提供商上报或估算） |
 
 ---
 

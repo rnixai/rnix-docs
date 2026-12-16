@@ -17,7 +17,10 @@ The `AgentManifest` structure defines the Agent's configuration manifest:
 | `max_tokens` | `int64` | Optional | Per-process token budget (`0` = unlimited) |
 | `max_cost` | `float64` | Optional | Per-process cost budget in USD (`0` = unlimited) |
 | `context_budget` | `int` | Optional | Context budget (token count) |
-| `ctx_size` | `int` | Optional | Context message slot limit (`0` = default) |
+| `ctx_size` | `int` | Optional | Optional cap on context message count (`0` = no cap, the default) |
+| `compact_timeout` | `string` | Optional | Compaction timeout (e.g. `"3m"`); unset = provider `timeout_sec` × 4, minimum 30s |
+| `loop_threshold` | `int` | Optional | Fine-grained loop-detection threshold (default `30`, suspension at 2×; negative = disabled) |
+| `coarse_loop_threshold` | `int` | Optional | Coarse loop-detection threshold (default `60`, suspension at 2×; negative = disabled) |
 | `step_timeout` | `string` | Optional | Per-step heartbeat timeout (e.g. `"10m"`; default `"5m"`; `"0"` = disabled) |
 | `language` | `string` | Optional | Preferred response language (e.g. `Chinese`, `English`) |
 | `project_doc` | `bool` | Optional | Inject project-root `AGENTS.md` into the system prompt (unset = enabled) |
@@ -29,14 +32,14 @@ The `AgentManifest` structure defines the Agent's configuration manifest:
 | Field | Type | Description |
 |------|------|------|
 | `provider` | `string` | LLM provider — references a provider instance name defined in `providers.yaml` |
-| `preferred` | `string` | Preferred model (e.g., `deepseek-v4-flash`) |
+| `preferred` | `string` | Preferred model (e.g., `deepseek-flash`) |
 | `fallback` | `string` | Fallback model (e.g., `deepseek-v4-pro`) |
 | `fallback_provider` | `string` | Cross-provider fallback; empty = same provider |
 | `reasoning_effort` | `string` | Agent-level reasoning effort default; passed through verbatim (empty = defer to driver snapshot) |
 
 **Model Selection Priority:** CLI `--model` flag > Agent manifest `preferred` > driver default
 
-**Provider Selection Priority:** CLI `--provider` flag > Agent manifest `models.provider` > default `claude`
+**Provider Selection Priority:** CLI `--provider` flag > Agent manifest `models.provider` > `providers.yaml` `default_provider` > built-in default `deepseek`
 
 ### 3.3 instructions.md Format
 
@@ -114,7 +117,7 @@ name: code-analyst
 description: "Agent that analyzes code quality, identifies issues, and provides improvement suggestions"
 models:
   provider: deepseek
-  preferred: deepseek-v4-flash
+  preferred: deepseek-flash
   fallback: deepseek-v4-pro
 skills:
   - code-analysis

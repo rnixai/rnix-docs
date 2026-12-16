@@ -55,7 +55,7 @@ Rnix Compose 的 DAG 调度引擎会自动解析依赖，按拓扑排序确定�
 ```yaml
 version: "1.0"
 intent: "代码审查工作流"
-model: "deepseek-v4-flash"
+model: "deepseek-flash"
 agents:
   analyzer:
     intent: "分析 src/server.go 的代码质量"

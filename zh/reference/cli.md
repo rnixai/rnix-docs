@@ -180,12 +180,16 @@ $ rnix ps -a
         "intent": "分析代码",
         "skills": ["code-analysis"],
         "tokens_used": 456,
-        "elapsed_ms": 3200
+        "elapsed_ms": 3200,
+        "provider": "deepseek",
+        "model": "deepseek-flash"
       }
     ]
   }
 }
 ```
+
+已结束和已挂起的进程还会带上 `suspend_reason`（如 `quota_exhausted`、`loop_detected`、`context_full`）、`exit_reason` 和 `exit_code`（同时 `exit_code_set: true`），可据此查看进程为何结束，包括额度耗尽这类异步发生的驱动错误。
 
 **无活跃进程时：** `No active processes.`
 
@@ -304,7 +308,7 @@ rnix strace <pid> --raw --uuid <uuid>    # 定位已被 reap 的进程
 **默认输出：**
 
 ```
-rnix v0.1.0
+rnix v0.15.0
 commit:  cd9c568
 built:   2026-03-15T07:23:57Z
 ```
@@ -312,13 +316,13 @@ built:   2026-03-15T07:23:57Z
 **开发构建（无 ldflags）：**
 
 ```
-rnix v0.1.0-dev
+rnix v0.15.0-dev
 ```
 
 **JSON 输出：**
 
 ```json
-{"ok": true, "data": {"version": "0.1.0", "git_commit": "cd9c568", "build_date": "2026-03-15T07:23:57Z"}}
+{"ok": true, "data": {"version": "0.15.0", "git_commit": "cd9c568", "build_date": "2026-03-15T07:23:57Z"}}
 ```
 
 ### 4.7 JSON 响应格式
@@ -1068,6 +1072,21 @@ $ rnix synergy list --json
 参数: [agent-name] — 可选的智能体名称（0 或 1 个参数）
 ```
 
+**子命令：`rnix immune forget [template]`**（0.13.0 新增）
+
+从免疫威胁库中删除已学到的威胁签名。签名是从误报中学来时，用它纠正。
+
+```
+用法: rnix immune forget [template] [--metric <syscall>] | --all
+```
+
+| 参数 | 说明 |
+|------|------|
+| `--metric` | 只删除某个指标（syscall 名）的签名 |
+| `--all` | 清空整个威胁库（无需 template 参数） |
+
+威胁签名按项目分别存储并去重，超过 `threat_ttl_days`（默认 30）自动过期，总数上限为 `max_threats`（默认 500）。
+
 **示例：**
 
 ```
@@ -1080,6 +1099,7 @@ Threat Memory: 0 signatures
 
 $ rnix immune resume 42
 $ rnix immune similarity code-analyst
+$ rnix immune forget sa-orchestrator --metric Shutdown
 ```
 
 ### 4.33 rnix config — 配置管理
@@ -1211,7 +1231,7 @@ Feature flag 始终按字母序列出。
 
 ### 4.36 rnix doctor — LLM Provider 健康诊断 {#rnix-doctor}
 
-对 rnix 配置和每个已配置的 LLM provider 运行环境健康检查。这是 [`rnix check`](#rnix-check)（聚焦 MCP 等子系统前置条件）的 LLM provider 对应物。它报告 cwd、命令可达性、认证模式，并在带 `--probe` 时对每个 provider 触发一次 live `"Respond with hello."` 探测。报告 `pass` / `warn` / `fail` 状态。
+对 rnix 配置和每个已配置的 LLM provider 运行环境健康检查。这是 [`rnix check`](#rnix-check)（聚焦 MCP 等子系统前置条件）的 LLM provider 对应物。它报告 cwd、命令可达性、认证模式，并在带 `--probe` 时对每个 provider 触发一次 live `"Respond with hello."` 探测。报告 `pass` / `warn` / `fail` 状态。API Key 按 spawn 相同的规则从项目 `.env` 文件解析（`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`，再回退到 daemon 环境），只写在 `.env` 里的 key 不会再被报告为未设置。
 
 ```
 用法：rnix doctor [--probe] [--provider <name>] [--json]
@@ -1495,6 +1515,7 @@ Spawn 时自动挂载，格式 `/mnt/mcp/{pid}-{serverName}`。子路径映射�
 | `1` | 错误描述 | 推理过程中出错 |
 | `2` | `"budget_exhausted"` | 累计 token 预算超限（`max_tokens`），自暂停 |
 | `2` | `"max_turns_reached"` | 超过最大推理轮次，自暂停 |
-| `2` | `"loop_detected"` | 检测到重复动作循环，自暂停 |
+| `2` | `"loop_detected"` | 同一动作反复得到相同结果（`loop_threshold` 的 2 倍），自暂停 |
+| `2` | `"quota_exhausted"` | 提供商额度窗口耗尽（或所需等待超过重试预算），挂起；提供商声明了重置时间时到点自动恢复，否则需手动 resume |
 | `2` | `"user_suspended"` | 用户发起的暂停（SIGPAUSE） |
 | `3` | `"context_full"` | 单步输入 token 超过 `context_budget`，自暂停（可通过 resume 恢复） |

@@ -24,21 +24,23 @@ providers:
     command: agent              # CLI 二进制命令名（默认："agent"）
 
   - name: ollama
-    driver: openai-compat
+    driver: openai
     base_url: http://localhost:11434/v1
     default_model: llama3
 
   - name: groq
-    driver: openai-compat
+    driver: openai
     base_url: https://api.groq.com/openai/v1
     api_key_env: GROQ_API_KEY
     default_model: llama-3.3-70b-versatile
 
   - name: deepseek
-    driver: openai-compat
-    base_url: https://api.deepseek.com/v1
+    driver: openai
+    base_url: https://api.deepseek.com
     api_key_env: DEEPSEEK_API_KEY
-    default_model: deepseek-chat
+    default_model: deepseek-flash
+    models:
+      deepseek-flash: {context_window: 1000000}
 
   - name: gemini
     driver: gemini
@@ -46,14 +48,15 @@ providers:
     default_model: gemini-2.0-flash
 
   - name: openai
-    driver: openai
+    driver: openai-responses     # Responses API：新款 OpenAI 模型可同时用工具和推理
     api_key_env: OPENAI_API_KEY
-    default_model: gpt-4o
+    default_model: gpt-5.1
 
   - name: anthropic-api
     driver: anthropic
     api_key_env: ANTHROPIC_API_KEY
-    default_model: claude-sonnet-4-20250514
+    default_model: claude-sonnet-5-5
+    reasoning_effort: high       # thinking_mode 留空 → adaptive
 
   - name: qwen
     driver: qwen-cli
@@ -66,12 +69,17 @@ providers:
 |------|---------|------|
 | `claude-cli` | 调用 Claude Code CLI（`claude -p`） | Anthropic Claude |
 | `cursor-cli` | 调用 Cursor CLI（`agent --print`） | Cursor |
-| `openai-compat` | 调用 OpenAI 兼容的 HTTP API 端点 | Ollama、Groq、DeepSeek 及任何 OpenAI 兼容服务 |
 | `qwen-cli` | 调用通义千问 Code CLI（`qwen --output-format json …`） | Qwen Code |
 | `codex-cli` | 调用 OpenAI Codex CLI | OpenAI Codex |
-| `openai` | OpenAI 官方 SDK（`github.com/openai/openai-go/v3`） | OpenAI GPT-4、GPT-4o |
+| `openai` | 通过 OpenAI 官方 SDK（`openai-go/v3`）调用 Chat Completions，同时服务所有 OpenAI 兼容端点 | OpenAI、DeepSeek、Ollama、Groq、OpenRouter、GLM |
+| `openai-responses` | OpenAI Responses API（`POST /responses`），无状态，支持工具与推理项回放 | OpenAI 新款推理模型 |
 | `gemini` | 原生 Gemini API（`google.golang.org/genai`） | Google Gemini |
-| `anthropic` | Anthropic 官方 SDK（`anthropic-sdk-go`） | Claude（通过 API，非 CLI） |
+| `anthropic` | Anthropic 官方 SDK（`anthropic-sdk-go`） | Claude（通过 API，非 CLI）；DeepSeek `/anthropic` 端点 |
+| `replay` | 按脚本返回预设响应，用于确定性测试 | `rnix agtest`（不用于生产） |
+
+::: warning `openai-compat` 已于 0.14 移除
+所有 OpenAI 兼容端点现在都由统一的 `openai` 驱动服务。把已有配置中的 `driver: openai-compat` 改成 `driver: openai` 即可，`base_url`、`api_key_env` 和模型设置保持不变。
+:::
 
 ### CLI 命令别名
 
@@ -119,7 +127,7 @@ claude       cli     healthy   sonnet             -
 cursor       cli     healthy   claude-3.5-sonnet  -
 ollama       http    healthy   llama3             45ms
 groq         http    healthy   llama-3.3-70b      120ms
-deepseek     http    offline   deepseek-chat      timeout
+deepseek     http    offline   deepseek-flash     timeout
 ```
 
 ### 高级提供商选项
@@ -129,12 +137,18 @@ deepseek     http    offline   deepseek-chat      timeout
 | `mode` | `string` | `"stream"` | 响应模式：`"stream"` 为 SSE 流式，`"call"` 为单次响应 |
 | `max_tokens` | `int` | `0` | 每次 LLM 调用的最大输出 token 数；`0` 使用 API 默认值 |
 | `cost_per_token` | `float64` | `0` | 每 token 成本（美元），用于预算追踪；`0` 禁用成本追踪 |
-| `thinking_budget` | `int` | `0` | 思考预算 token 数（`gemini`、`anthropic` 和 `openai-compat` 驱动）；`0` 禁用 |
+| `thinking_budget` | `int` | `0` | 旧式思考预算 token 数（`gemini` ≤2.5、Claude 4.5 的 `anthropic` extended thinking）；`0` 禁用。新模型改用 `reasoning_effort` |
 | `reasoning_effort` | `string` | `""` | 透传给提供商的离散推理强度（见下文）；为空时使用提供商原生默认 |
 | `extra_args` | `string[]` | `[]` | 传递给 CLI 的额外参数（仅 `claude-cli`、`qwen-cli`、`codex-cli`） |
 | `timeout_sec` | `int` | `0` | 每请求超时（秒）；`0` = 驱动默认值（CLI 驱动为 5 分钟） |
 | `grace_sec` | `int` | `0` | CLI 在 `SIGTERM` 与 `SIGKILL` 之间的宽限期；`0` = 驱动默认值（20 秒） |
-| `models` | `map` | `{}` | 按模型名分键的元数据：`<model>: {context_window: N}`，用于推导 `context_budget` |
+| `max_concurrency` | `int` | `4` | 所有进程对该提供商同时在途的请求上限；不接受负数 |
+| `max_tokens_field` | `string` | `max_tokens` | 仅 `openai`：输出上限写进 `max_tokens` 还是 `max_completion_tokens`（OpenAI 推理模型用后者） |
+| `thinking_mode` | `string` | `""` | 仅 `anthropic`：透传到 `thinking.type`。留空时：设了 effort 用 `adaptive`，设了 budget 用 `enabled`，都没设则不发。保留值 `omit` 表示不发 thinking 字段 |
+| `thinking_display` | `string` | `summarized` | 仅 `anthropic`：adaptive/enabled 思考的 `thinking.display` |
+| `thinking_binding` | `string` | `""` | 仅 `anthropic`：设为 `error` 开启严格的思考块前缀校验（见下文） |
+| `reasoning_summary` | `string` | `auto` | 仅 `openai-responses`：`reasoning.summary`；保留值 `off` 表示不发 |
+| `models` | `map` | `{}` | 按模型名分键的元数据：`<model>: {context_window: N}`，决定上下文预算、用量显示和 compact 阈值 |
 
 **示例** — 带思考预算的 Gemini：
 
@@ -146,16 +160,20 @@ deepseek     http    offline   deepseek-chat      timeout
   thinking_budget: 8192
 ```
 
-**示例** — DeepSeek V4 扩展推理：
+**示例** — DeepSeek 思考模式：
 
 ```yaml
 - name: deepseek-think
-  driver: openai-compat
-  base_url: https://api.deepseek.com/v1
+  driver: openai
+  base_url: https://api.deepseek.com
   api_key_env: DEEPSEEK_API_KEY
-  default_model: deepseek-reasoner
-  thinking_budget: 16384
+  default_model: deepseek-flash
+  reasoning_effort: high
 ```
+
+::: tip DeepSeek 模型名
+`deepseek-chat` 和 `deepseek-reasoner` 已于 2026-07-24 停用，默认模型改为 `deepseek-flash`。HTTP 402（余额不足）按额度耗尽处理。
+:::
 
 ### 推理强度（Reasoning Effort） {#reasoning-effort}
 
@@ -179,7 +197,7 @@ OpenAI、Anthropic 和 Gemini 的较新模型用离散的**强度等级**而非 
 该值透传时不做大小写归一化。Gemini 要求大写（`HIGH`），OpenAI 和 Anthropic 要求小写（`high`）。写错大小写时由提供商报错，而非 Rnix。
 :::
 
-**驱动支持** — `openai`、`openai-compat`、`anthropic`、`gemini`、`claude-cli`、`codex-cli` 会将该值转发到各自的原生接口。`cursor-cli` 和 `qwen-cli` 没有 effort 参数；配置了也会被忽略并记录警告。
+**驱动支持** — `openai`、`openai-responses`、`anthropic`、`gemini`、`claude-cli`、`codex-cli` 会将该值转发到各自的原生接口。`cursor-cli` 和 `qwen-cli` 没有 effort 参数；配置了也会被忽略并记录警告。
 
 **按 spawn 覆盖。** effort 也可在每次进程级设置，通过四级兜底解析（最高非空者胜出）：
 
@@ -197,7 +215,74 @@ rnix "审计这个模块的竞态" --reasoning-effort high
 一旦在提供商上设置了 `reasoning_effort`，它就成为该提供商的事实地板——第 1、2 级可以抬高或改变它，但若都未指定，最终生效的是提供商值而非 API 原生默认。
 :::
 
+::: warning OpenAI Chat Completions 与工具
+GPT-5.4 及以后的模型在 Chat Completions 上，effort 不为 `none` 时不能调用工具。这类模型请使用 `openai-responses` 驱动。
+:::
+
 与旧版 `thinking_budget` 的关系见配置指南的 [推理强度](/zh/guide/configuration#reasoning-effort) 说明。
+
+### Claude 思考模式
+
+`anthropic` 驱动中，effort 与思考类型是两个独立设置：
+
+| 配置 | 结果 |
+|------|------|
+| 设了 `reasoning_effort`，`thinking_mode` 留空 | `thinking.type: adaptive`（Claude 5.x） |
+| 设了 `thinking_budget`，`thinking_mode` 留空 | `thinking.type: enabled` 并带该预算（Claude 4.5 extended thinking） |
+| `thinking_mode: <值>` | 原样发送（`adaptive`、`enabled`、`disabled` 等） |
+| `thinking_mode: omit` | 完全不发 thinking 字段，只发 effort |
+
+`thinking_display` 默认为 `summarized`，推理内容在 Dashboard 中保持可见。开启思考且未配置 `max_tokens` 时，驱动使用更大的输出上限（流式 32000 / call 16000），避免思考挤掉正文。
+
+```yaml
+- name: claude-api
+  driver: anthropic
+  api_key_env: ANTHROPIC_API_KEY
+  default_model: claude-sonnet-5-5
+  reasoning_effort: high
+```
+
+::: warning Claude 4.5 与兼容端点
+Claude 4.5 及更早的模型不接受 `adaptive`，会返回 HTTP 400。这类 provider 如果只配了 `reasoning_effort`，请改为 `thinking_mode: enabled` 加 `thinking_budget`，或设 `thinking_mode: omit`。
+:::
+
+### 思考块前缀绑定（Claude 5.x）
+
+Claude 5.x 思考块的签名绑定了产出时的提示词前缀。Rnix 自己会改写前缀（compact、清理旧工具输出、system prompt 的动态段、resume），这会让 API 拒收旧思考块（`The block is bound to a different conversation`），或静默沿用失效的推理。
+
+- **主动处理**：内核为每个请求记录指纹，发现本次请求不是「上次请求 + 追加消息」时，如果历史中有带签名的思考块，`anthropic` 驱动会发送 `thinking-binding-controls` beta 头并请求 `drop_block`，由 API 只丢弃失效的块。前提是端点支持该控制（`api.anthropic.com`，或配置了 `thinking_binding: error`）且思考模式解析为 `adaptive`；否则请求保持不变。
+- **报错后恢复**：API 仍返回 mismatch 错误时，进程进入恢复模式（此后每个请求都带 `drop_block`；非 adaptive 模式下改为剥离思考块），并重发一次，不占用重试预算。该状态在 resume 后保留。
+- **严格模式**（可选）：`thinking_binding: error` 让每个 adaptive 请求在前缀失配时直接报错而不是静默降级，然后按同样方式恢复。
+
+两条路径都会发 `ThinkingBinding` 事件（`prefix_rewritten`、`drop_block_latched`、`dropped`），可在 `rnix strace` 中查看。
+
+### OpenAI Responses 驱动
+
+`driver: openai-responses` 调用 `POST /responses`：
+
+```yaml
+- name: openai
+  driver: openai-responses
+  api_key_env: OPENAI_API_KEY
+  default_model: gpt-5.1
+  reasoning_effort: high
+  reasoning_summary: auto     # 默认值；"off" 表示不请求摘要
+```
+
+- **无状态**：每个请求都发 `store: false` 和完整历史。Rnix 的 compact、清理、resume 和 fallback 都会改写历史，服务端保存的状态跟不上。
+- **工具与推理跨轮回传**：推理项（含加密推理）按原顺序回放。若某一轮的工具调用变了、请求的模型变了，或归档的推理项没有加密内容，则该轮改为按普通历史重建。
+- **200 流中的错误**按 HTTP 错误同样分类（限流、额度、服务端过载、上下文超长）。流没有收到终态事件就结束时视为不完整并重试，不会把半截文本当作成功返回。
+
+### 停止原因与推理 token
+
+`anthropic`、`openai`、`openai-responses`、`gemini` 驱动逐步记录提供商返回的停止原因（`max_tokens`、`length`、`refusal` 等），异常停止会发事件，截断不再无声无息。提供商上报的推理 token 数逐步保存（`reasoning_tokens`），并在 Dashboard inspector 中显示；只用于观测，不计入 token 总量和成本。
+
+### 限流与额度
+
+- **遵从服务端等待时长**：限流响应声明了重试时间（`Retry-After`）时，进程按该时长等待，而不是在同一窗口内反复重试。
+- **额度挂起**：提供商报告额度窗口耗尽，或所需等待超过进程内重试预算时，进程会被挂起（`suspend_reason: quota_exhausted`）并保留状态。提供商声明了窗口重置时间时，进程会在该时间自动恢复（`resume_at_ms`）；否则用 `rnix resume` 手动恢复。Supervisor 不会重启因额度挂起的子进程。
+- **并发闸门**：`max_concurrency`（默认 4）限制所有进程对同一提供商的在途请求数，避免多个进程同时重试叠加成请求风暴。
+- **SDK 重试**：429/503/529 响应绕过 SDK 自带的重试，直接交给上面的处理逻辑；5xx 和网络错误保留 SDK 的退避重试。
 
 ### Codex 沙箱模式（Sandbox Mode）
 
@@ -316,7 +401,7 @@ HTTP 提供商通过环境变量引用 API Key——密钥不会存储在配置�
 
 ```yaml
 - name: groq
-  driver: openai-compat
+  driver: openai
   api_key_env: GROQ_API_KEY   # 运行时读取 $GROQ_API_KEY
 ```
 
@@ -357,7 +442,7 @@ myproject/.rnix/providers.yaml
 命中率 = CacheReadInputTokens / (input_tokens + CacheReadInputTokens)
 ```
 
-`openai-compat` 和 CLI 驱动的计算公式为：
+`openai`（含 DeepSeek 等兼容端点）和 CLI 驱动的计算公式为：
 
 ```
 命中率 = cached_tokens / input_tokens   （OpenAI 惯例：input 已包含 cached）
@@ -371,7 +456,7 @@ myproject/.rnix/providers.yaml
 - name: anthropic-api
   driver: anthropic
   api_key_env: ANTHROPIC_API_KEY
-  default_model: claude-sonnet-4-20250514
+  default_model: claude-sonnet-5-5
 ```
 
 在环境变量或项目 `.env` 文件中设置 `ANTHROPIC_API_KEY`。
