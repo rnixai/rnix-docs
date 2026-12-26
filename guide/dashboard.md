@@ -310,12 +310,17 @@ From `rnix top`, press `d` to switch directly to the dashboard, carrying the cur
 | `l` | View log for selected process |
 | `r` | Toggle recording for selected process |
 | `a` | Toggle alerts panel |
+| `A` (Shift+A) | Follow the most active process on/off |
 | `L` (Shift+L) | Open LLM conversation viewer |
 | `d` | Enter Debug mode |
 | `?` | Show keyboard shortcut help overlay |
 | `q` | Quit dashboard |
 
 Selecting an agent in the tree **links** all panels to show that agent's data.
+
+### Following the Active Process
+
+Press `A`, or start with `rnix dashboard --follow`, to always show the process that is working at the moment. The tree title then shows `[follow]`. The dashboard moves on once the current process has been quiet for 5 seconds. Following is off by default and ends when you select a process yourself.
 
 ---
 

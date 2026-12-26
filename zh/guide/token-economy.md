@@ -1,70 +1,46 @@
 # Token 经济与声誉
 
-Rnix 实现了 token 经济体系，包含预算池、合约 SLA、智能体声誉评分和 Skill 协同涌现，用于优化多智能体资源分配。
+介绍 Rnix 怎样限制智能体的 token、按 SLA 检查结果、记录智能体的表现，以及组合配合得好的技能。
 
 ---
 
-## Token 预算池
+## Token 预算
 
-每个 Compose 工作流被分配一个总 token 预算池。智能体从这个共享池中请求分配额度。
+### 工作流的预算
 
-### 配置
+Compose 文件可以给所有智能体设一个总预算：
 
 ```yaml
-# compose.yaml
+# .rnix/compose.yaml
 version: "1.0"
 intent: "Code review workflow"
-budget_pool:
-  total: 50000        # 整个工作流的总 token 数
-  allocation: priority # priority | equal | proportional
+token_budget: 50000
 
 agents:
   analyzer:
     intent: "Analyze code quality"
     agent: "code-analyst"
-    budget: 20000      # 智能体级别的预算（从池中分配）
-    priority: high     # 影响竞争时的分配
+    priority: high
   doc-gen:
     intent: "Generate docs"
-    budget: 15000
-    priority: normal
+    max_tokens: 15000
+    depends_on:
+      analyzer: completed
 ```
 
-### 分配策略
+预算在智能体启动前按优先级一次分好：`high` 权重 10，`normal` 5，`low` 1。这个例子里 `analyzer` 分到 33,333 个 token。`doc-gen` 本来分到 16,666 个，但它自己的 `max_tokens` 更小，所以按 15,000 算。某个智能体没用完的部分不会转给别人。
 
-| 策略 | 行为 |
-|------|------|
-| `priority` | 高优先级和关键路径上的智能体获得更多 token；低优先级任务排队或降级 |
-| `equal` | 所有智能体均分 |
-| `proportional` | 基于历史消耗模式分配 |
+### 达到上限时
 
-当多个智能体竞争有限预算时，**价格信号机制**调度分配——关键路径智能体优先，非关键任务等待。
+| 上限 | 统计范围 | 达到之后 |
+|------|----------|----------|
+| `max_tokens` | 进程到目前为止的全部 token | 进程自行挂起，退出码 2 |
+| `agent.yaml` 里的 `context_budget` | 单步的提示词 | Rnix 先压缩一次对话，仍然超出才自行挂起，退出码 3 |
 
-### 预算强制执行
-
-Rnix 实施两套独立的预算机制：
-
-**累计预算**（`max_tokens`）— 进程生命周期内的总 token 消耗：
-
-```
-每次 LLM 调用：
-  proc.TokensUsed += response.TokensUsed
-
-  if max_tokens > 0 && TokensUsed >= max_tokens:
-    selfSuspend(ExitStatus{Code: 2, Reason: "budget_exhausted"})
-```
-
-**单步上下文守卫**（`context_budget`）— 单次调用的输入 token 上限：
-
-```
-每次 LLM 调用：
-  if context_budget > 0 && response.InputTokens >= context_budget:
-    selfSuspend(ExitStatus{Code: 3, Reason: "context_full"})
-```
-
-两种触发都会使进程**自暂停**（非终止），意味着可以通过 `rnix resume` 恢复。若未显式设置 `context_budget`，则自动推导为 `context_window × 0.9`。
-
-退出码：0 = 正常，1 = 错误，**2 = 已暂停**（预算/循环/轮次），**3 = 上下文满**。
+- 挂起的进程保留已做的工作，用 `rnix resume <uuid>` 继续；在工作流里用 `rnix compose resume --node <name>`。
+- 最终答案不会被丢掉：它超出上限时只会警告。
+- 没设 `context_budget` 时，取 `providers.yaml` 里 `context_window` 的 90%。
+- `context_budget` 对 claude、codex 等 CLI provider 不起作用，它们自己管理上下文。
 
 ### Token 计量与自动截断
 
@@ -74,13 +50,13 @@ Rnix 对工具结果实施每设备的 token 限制，防止单次工具调用�
 
 | 设备 | MaxResultTokens | 理由 |
 |--------|----------------|-----------|
-| `/dev/fs`（文件系统） | 25,000 | 大文件读取 |
+| `/dev/fs`（文件系统） | 5,000–25,000 | 大文件读取 |
 | `/dev/shell`（Shell） | 30,000 | 详细的命令输出 |
 | MCP 工具 | 25,000 | 外部服务器结果 |
 | `/dev/lsp`（LSP） | 100,000 | 复杂的代码智能结果 |
 | `/dev/web`（Web） | 100,000 | 网页内容 |
 | `/dev/memory`（记忆） | 1,000–4,000 | 召回结果 |
-| `/dev/intent`（意图） | 4,096–8,192 | 计划分解 |
+| `/dev/intent`（意图） | 256–16,384 | 计划分解 |
 | `/dev/skills`（技能） | 1,000 | 技能发现 |
 
 当工具结果超过其 `MaxResultTokens` 限制时，Rnix 使用二分搜索算法截断内容（正确处理混合 ASCII 和 CJK 文本），并附加截断标记。
@@ -91,60 +67,62 @@ Rnix 对工具结果实施每设备的 token 限制，防止单次工具调用�
 
 ---
 
-## 合约 SLA
+## SLA
 
-智能体通过显式**合约**协作，定义质量期望：
+Compose 节点可以写明对结果的期望：
 
-### 合约字段
+```yaml
+version: "1.0"
+intent: "List problems"
+agents:
+  analyzer:
+    intent: "List the problems in ./src as JSON"
+    agent: "code-analyst"
+    sla:
+      max_tokens: 3000
+      max_duration_ms: 30000
+      output_format: json
+```
 
-| 字段 | 说明 |
-|------|------|
-| `input_format` | 预期输入结构 |
-| `output_quality` | 质量标准（模式匹配或 LLM 评估） |
-| `max_tokens` | 最大 token 消耗量 |
-| `timeout` | 最大执行时间 |
-| `sla_level` | bronze / silver / gold |
+| 字段 | 达标条件 |
+|------|----------|
+| `max_tokens` | 节点用的 token 不超过这个数 |
+| `max_duration_ms` | 用时不超过这么久 |
+| `output_format` | 结果是合法的 `json`，或至少有一个标题的 `markdown` |
 
-### SLA 评估
-
-合约执行完成后，系统自动评估：
-
-1. **输出质量** — 结果是否满足定义的标准？
-2. **Token 效率** — Token 预算是否被有效利用？
-3. **响应时间** — 执行是否在超时范围内完成？
-
-评估结果反馈到声誉系统。
+节点完成后才检查，不会中止节点，也不会让它失败。运行失败的节点一律算没达标。结论显示在 `rnix compose up` 的汇总里，并记到智能体名下。
 
 ---
 
-## 智能体声誉系统
+## 智能体声誉
 
-每个 Agent 模板基于历史表现累积声誉分数：
+每次 SLA 检查都会记入智能体的记录。没有写 `sla` 的运行不记录。
 
 ```bash
 $ rnix reputation code-analyst
 Agent: code-analyst
-  Executions:    47
-  Success rate:  93.6%
-  Avg tokens:    2,340
-  SLA met:       89.4%
-  Reputation:    ★★★★☆ (4.2/5.0)
+Score: 0.87
+Success Rate: 93.6%
+Avg Token Usage: 2,340
+Avg Duration: 4200ms
+Total Records: 47
+Trend: stable
 
-$ rnix reputation            # 按声誉列出所有智能体
+$ rnix reputation            # 所有智能体，分数高的在前
 ```
 
-### 声誉指标
+分数在 0 到 1 之间：
 
-| 指标 | 权重 | 说明 |
+| 组成 | 权重 | 含义 |
 |------|------|------|
-| 成功率 | 40% | 无错误完成任务的百分比 |
-| Token 效率 | 25% | 平均 token 使用量与预算利用率 |
-| SLA 达标率 | 25% | 满足合约 SLA 的百分比 |
-| 速度 | 10% | 平均执行时间与超时的比值 |
+| 成功率 | 70% | 达到 SLA 的比例 |
+| token 用量稳定 | 30% | 平均用量与最贵一次的比值 |
 
-### 自动选择
+没有记录的智能体是 0.5 分。趋势是最近五次与全部记录的比较。
 
-当 Reconciler 或 Compose 引擎需要选择 Agent 模板时（例如用于意图分解），会**优先选择高声誉模板**——这是一种自然选择机制，表现更好的智能体会被更多使用。
+### 选择智能体
+
+在 Compose 节点的 `candidates` 里列出几个智能体，由分数最高的执行。见 [Compose 编排](/zh/guide/compose#sla)。
 
 ---
 
@@ -159,7 +137,7 @@ $ rnix reputation            # 按声誉列出所有智能体
 ---
 name: security-scan
 description: "Scan for security vulnerabilities"
-allowed-tools: /dev/fs /dev/shell
+allowed-tools: Read Grep Bash
 synergy:
   - with: code-analysis
     instruction: |
@@ -175,29 +153,22 @@ synergy:
 当智能体同时加载 `security-scan` 和 `code-analysis` 时，Rnix 自动：
 1. 检测声明的协同关系
 2. 将协同指令追加到系统提示词
-3. 在协同矩阵中记录该组合的表现
+
+组合的表现另外记录，见下文。
 
 ### 协同矩阵
 
 ```bash
 $ rnix synergy list
-Known effective Skill combinations:
-  security-scan + code-analysis     → +23% quality  (47 observations)
-  code-analysis + dependency-check  → +15% coverage (32 observations)
+SKILLS                    SUCCESS  AVG TOKENS  EXECUTIONS   VS SOLO  TOKEN GAIN  STATUS
+code-analysis,security-scan  92.0%       2,100          25    +14.0%      +12.5%  recommended
 ```
 
-协同矩阵追踪哪些 Skill 组合在历史上产生了显著优于单个 Skill 的效果，数据基于声誉系统。
+Rnix 记录各种技能组合的表现，数据来自写了 `sla` 的 Compose 节点和默认智能体。`VS SOLO` 和 `TOKEN GAIN` 是组合与单独使用这些技能的比较。组合的成功率高出 10 个百分点以上时，会标为推荐。
 
-### 协同 → 干细胞匹配反馈
+### 对默认智能体的影响
 
-协同数据反馈到干细胞分化系统。当 Stem Agent 为新意图匹配技能时，匹配结果使用协同分数重新排序：
-
-1. **基础匹配** — StemMatcher 按关键词与意图的重叠度评分
-2. **协同提升** — 有成功协同记录的技能组合获得优先权
-3. **声誉加权** — 单个技能的声誉分数进一步调整排名
-4. **ε-探索** — 小概率尝试未经验证的组合，防止收敛到局部最优
-
-这形成了完整的反馈闭环：更好的技能组合 → 更高的声誉 → 未来匹配中被优先选择 → 更多数据 → 更精准的协同分数。
+默认智能体会挑选和任务匹配的技能。匹配程度影响最大，以前表现好的技能排名会靠前。最多加载三个。
 
 ---
 

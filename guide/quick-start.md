@@ -154,7 +154,7 @@ $ rnix daemon stop           # Stop daemon
 ### Compose (YAML workflow)
 
 ```yaml
-# compose.yaml
+# .rnix/compose.yaml
 version: "1.0"
 intent: "Code review workflow"
 agents:
@@ -180,7 +180,7 @@ $ rnix -i 'spawn "Analyze code" --agent=analyst | spawn "Generate docs"'
 ### Declarative Intent
 
 ```bash
-$ rnix intent apply "Refactor auth module to use JWT"
+$ rnix apply "Refactor auth module to use JWT"   # Shows the sub-tasks and asks first
 $ rnix intent status
 ```
 
@@ -191,13 +191,17 @@ $ rnix intent status
 Expose your LLM providers as an OpenAI-compatible API:
 
 ```bash
+$ export RNIX_SERVE_TOKEN=choose-a-key
 $ rnix serve
-[serve] listening on http://localhost:8080
-[serve] endpoints: /v1/chat/completions, /v1/models
+Serving 2 providers on http://127.0.0.1:8080
+API key: the value of RNIX_SERVE_TOKEN
 
 $ curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $RNIX_SERVE_TOKEN" \
   -d '{"model": "claude", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
+
+Without `RNIX_SERVE_TOKEN`, Rnix creates a key for each run and prints it.
 
 ---
 
