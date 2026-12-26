@@ -96,7 +96,7 @@ agents:
 
 ## 智能体声誉
 
-每个指定了智能体的进程结束时都会记录，退出码为 0 算成功。写了 `sla` 的 Compose 节点会再记一条，内容是有没有达标。
+每个指定了智能体的进程结束时都会记录，退出码为 0 算成功。写了 `sla` 的 Compose 节点以是否达标为准。
 
 ```bash
 $ rnix reputation code-analyst

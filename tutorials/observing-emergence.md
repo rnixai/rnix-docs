@@ -283,13 +283,13 @@ Profiles: 1
 Active Monitors: 0
 Threat Memory: 0 signatures
 
-AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED
-rnix-tutorial-1a2b3~       5          520.4 tok/s          4.5s  2026-12-26
+AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED  PROJECT
+stem                       5       520.4 tok/s            4.5s  2026-12-26    rnix-tutorial-1a2b3c4d
 ```
 
 A profile needs 5 successful runs, which you have reached with the task in Step 4. If you see `No behavior profiles established.`, one of the runs failed; run another task and look again.
 
-The profile name consists of project and agent and is cut off in the table. `rnix immune status --json` shows it in full, ending in `/stem`.
+There is one profile per agent and project. In the output of `rnix immune status --json`, its name is `<project>/<agent>`.
 
 From now on, a process of this agent raises an alert if it makes one kind of call far more often than before: more than the average plus 3 standard deviations, more than 5 times, and more than 1.5 times the highest count so far. Alerts appear in this output while the process is running.
 
@@ -320,11 +320,11 @@ stem                       0.92            1
 summarizer                 1.00            1
 
 EDGES:
-FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
+AGENT                AGENT                SPAWN  MSG  TOTAL  REINFORCED
 stem                 summarizer               1    0      1
 ```
 
-Neighboring stages of a pipeline, child processes, and messages between agents count as cooperation. The two names of an edge are in alphabetical order, so `FROM` and `TO` do not tell who came first. From 5 interactions on, the edge is marked with `*` under `REINFORCED`.
+Neighboring stages of a pipeline, child processes, and messages between agents count as cooperation. The two names of an edge are in alphabetical order and do not tell who came first. From 5 interactions on, the edge is marked with `*` under `REINFORCED`.
 
 The topology is kept in memory and starts empty when the daemon restarts.
 

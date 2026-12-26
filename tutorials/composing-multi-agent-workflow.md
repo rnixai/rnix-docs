@@ -99,7 +99,7 @@ A misspelled field is an error. See [Compose Orchestration](/guide/compose#file-
 rnix compose up
 ```
 
-The first line appears at once, the rest when all agents are done:
+Each agent gets a line when it ends, and a summary follows when all are done:
 
 ```
 [compose] Starting orchestration: "Code review workflow"
@@ -138,7 +138,7 @@ You will see a list of the running processes:
 ```
 rnix top — 1 active | Tokens: 1,200 | Up: 2.3s
 
-  PID   PPID  STATE     AGENT                 TOKENS  ELAPSED
+  PID   PPID  STATE     SKILLS                TOKENS  ELAPSED
   ──────────────────────────────────────────────────────────────
 ▸ 5     0     running   code-analysis          1,200     2.3s
 
@@ -146,7 +146,6 @@ rnix top — 1 active | Tokens: 1,200 | Up: 2.3s
 ```
 
 The list is refreshed twice a second. Things to know when reading it:
-- The `AGENT` column shows the skills of the process
 - Only agents that have started are listed. `doc-gen` and `checker` appear when it is their turn
 - `Up` is the time since you opened `rnix top`
 

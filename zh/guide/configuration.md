@@ -126,7 +126,7 @@ rnix init
 rnix init --with-mcp-examples
 ```
 
-`rnix init` 是幂等的，已存在的内容会被跳过。全局目录中还会写入内置的 agent 和 skill。项目中会创建 `agents/`、`skills/`、`data/`、`state/` 和一个只有注释的 `config.yaml`；`providers.yaml` 等其他文件需要时自行添加。
+`rnix init` 是幂等的，已存在的内容会被跳过。全局目录中还会写入内置的 agent 和 skill。项目中会创建 `agents/`、`skills/`、`data/` 和 `state/`；`providers.yaml` 等其他文件需要时自行添加。
 
 `--with-mcp-examples` 不会覆盖已有的 `mcp.yaml`。详见 [MCP 集成](/zh/guide/mcp-integration#rnix-init-with-mcp-examples)。
 

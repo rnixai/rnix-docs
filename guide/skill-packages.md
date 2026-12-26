@@ -92,7 +92,7 @@ rnix skill update code-analysis --json       # JSON output
 |--------|--------|-------------|
 | `NAME` | SKILL.md frontmatter `name` | Skill identifier |
 | `VERSION` | `.registry.yaml` | Installed version, for registry skills |
-| `SOURCE` | `builtin` / `community` | `community` = installed from the registry; `builtin` = everything else, including skills you wrote yourself |
+| `SOURCE` | `local` / `community` | `community` = installed from the registry; `local` = everything else: the skills that come with rnix and those you wrote yourself |
 | `SCOPE` | `project` / `user` | Scope of the winning copy |
 | `NAMESPACE` | `native` / `agents` | Namespace of the winning copy |
 | `DESCRIPTION` | SKILL.md frontmatter `description` | Truncated to 40 chars |

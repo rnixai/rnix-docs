@@ -126,7 +126,7 @@ rnix init
 rnix init --with-mcp-examples
 ```
 
-`rnix init` is idempotent: it skips what already exists. The global directory also receives the built-in agents and skills. In the project it creates `agents/`, `skills/`, `data/`, `state/` and a `config.yaml` that contains only comments; add `providers.yaml` and the other files yourself when you need them.
+`rnix init` is idempotent: it skips what already exists. The global directory also receives the built-in agents and skills. In the project it creates `agents/`, `skills/`, `data/` and `state/`; add `providers.yaml` and the other files yourself when you need them.
 
 `--with-mcp-examples` never overwrites an existing `mcp.yaml`. See [MCP Integration](/guide/mcp-integration#rnix-init-with-mcp-examples).
 

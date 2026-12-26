@@ -283,13 +283,13 @@ Profiles: 1
 Active Monitors: 0
 Threat Memory: 0 signatures
 
-AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED
-rnix-tutorial-1a2b3~       5          520.4 tok/s          4.5s  2026-12-26
+AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED  PROJECT
+stem                       5       520.4 tok/s            4.5s  2026-12-26    rnix-tutorial-1a2b3c4d
 ```
 
 建立画像需要 5 次成功的运行，步骤 4 的任务正好达到。如果显示 `No behavior profiles established.`，说明有一次运行失败了；再运行一个任务后重新查看。
 
-画像名称由项目和智能体组成，在表格中会被截断。`rnix immune status --json` 显示完整名称，以 `/stem` 结尾。
+每个智能体在每个项目中各有一份画像。在 `rnix immune status --json` 的输出中，名称是 `<项目>/<智能体>`。
 
 从现在起，该智能体的进程如果某一类调用远多于以往就会告警：次数超过平均值加 3 倍标准差、超过 5 次，并且超过以往最高次数的 1.5 倍。告警在进程运行期间显示在此输出中。
 
@@ -320,11 +320,11 @@ stem                       0.92            1
 summarizer                 1.00            1
 
 EDGES:
-FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
+AGENT                AGENT                SPAWN  MSG  TOTAL  REINFORCED
 stem                 summarizer               1    0      1
 ```
 
-管道的相邻阶段、子进程和智能体之间的消息都算协作。一条边的两个名称按字母顺序排列，所以 `FROM` 和 `TO` 不表示先后。互动达到 5 次后，`REINFORCED` 列会标上 `*`。
+管道的相邻阶段、子进程和智能体之间的消息都算协作。一条边的两个名称按字母顺序排列，不表示先后。互动达到 5 次后，`REINFORCED` 列会标上 `*`。
 
 拓扑保存在内存中，daemon 重启后从空开始。
 

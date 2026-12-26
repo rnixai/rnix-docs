@@ -242,9 +242,7 @@ Each key hides or shows one type. The filter bar shows which types are on.
 | `r` | replan | `i` | immune |
 | `z` | specialize | `S` | script |
 
-`*` shows everything again, `f` leaves filter mode.
-
-Use `r`, `z`, and `X` as filter keys only in [debug mode](#debug-mode). Elsewhere they keep their normal meaning: resume, expand, and dismiss alerts.
+`*` shows everything again, `f` or `Esc` leaves filter mode. While it is open, these keys only change the filter; `r`, for example, does not resume a process.
 
 ### Top to Dashboard Navigation
 
@@ -308,6 +306,7 @@ rnix dashboard --load <record-id>
 | `[` / `]` | Slower / faster (0.5× to 8×) |
 | `,` / `.` | One event back / forward |
 | `0` / `$` | Start / end |
+| `Tab`, `1`–`8` | Switch panes |
 | `q` | Quit |
 
 Operations on live processes, such as pausing or killing, are not available here.

@@ -92,7 +92,7 @@ gdb>
 | | `break quality --eval <text>` | 响应**不**包含该文本时 |
 | **Budget** | `break budget 5000` | 进程用掉这么多 token 时，只触发一次 |
 
-正则表达式和文本必须是不含空格的一个词。
+正则表达式和文本可以含空格，加不加引号都行。
 
 ```
 gdb> break syscall Write

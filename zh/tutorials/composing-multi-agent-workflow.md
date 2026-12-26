@@ -99,7 +99,7 @@ agents:
 rnix compose up
 ```
 
-第一行立即显示，其余在所有 Agent 结束后显示：
+每个 Agent 结束时显示一行进度，全部结束后显示汇总表：
 
 ```
 [compose] Starting orchestration: "代码审查工作流"
@@ -138,7 +138,7 @@ rnix top
 ```
 rnix top — 1 active | Tokens: 1,200 | Up: 2.3s
 
-  PID   PPID  STATE     AGENT                 TOKENS  ELAPSED
+  PID   PPID  STATE     SKILLS                TOKENS  ELAPSED
   ──────────────────────────────────────────────────────────────
 ▸ 5     0     running   code-analysis          1,200     2.3s
 
@@ -146,7 +146,6 @@ rnix top — 1 active | Tokens: 1,200 | Up: 2.3s
 ```
 
 列表每秒刷新两次。阅读时注意：
-- `AGENT` 列显示的是进程的 Skill
 - 只列出已启动的 Agent。`doc-gen` 和 `checker` 轮到时才出现
 - `Up` 是打开 `rnix top` 以来的时间
 

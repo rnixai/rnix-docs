@@ -15,7 +15,7 @@
 
 **输出模式优先级：** `--json` > `--quiet` > `--verbose` > 默认
 
-所有子命令都接受这些 flag。`rnix daemon`、`rnix config show` 和 `rnix heartbeat status` 始终输出文本，加了 `--json` 也一样。加 `--quiet` 时 `rnix -i` 不输出任何内容，请看它的退出码。
+所有子命令都接受这些 flag。加 `--quiet` 时 `rnix -i` 不输出任何内容，请看它的退出码。
 
 `rnix --version` 打印版本号，`rnix completion <bash|zsh|fish|powershell>` 打印 shell 补全脚本。
 
@@ -381,7 +381,7 @@ type jsonErrorData struct {
 **行为：**
 
 1. **全局初始化** — 创建 `~/.config/rnix/` 及子目录 `agents/`、`skills/`，解压内嵌的智能体和技能，生成默认 `providers.yaml`、`config.yaml` 和 `init.yaml`
-2. **项目初始化** — 在当前工作目录创建 `.rnix/` 及子目录 `agents/`、`skills/`、`data/`、`state/`，以及初始 `config.yaml`
+2. **项目初始化** — 在当前工作目录创建 `.rnix/` 及子目录 `agents/`、`skills/`、`data/`、`state/`
 
 如果目录已存在，则跳过对应步骤并输出提示信息。
 
@@ -402,7 +402,7 @@ initialized project config: /path/to/project/.rnix
 参数: 无
 ```
 
-**显示内容：** 全屏交替屏 TUI，包含摘要栏（活跃数量、总 token、运行时间）和进程表，显示 PID、PPID、STATE、AGENT、TOKENS、ELAPSED 列。进程根据父子关系以树形层级展示。
+**显示内容：** 全屏交替屏 TUI，包含摘要栏（活跃数量、总 token、运行时间）和进程表，显示 PID、PPID、STATE、SKILLS、TOKENS、ELAPSED 列。进程根据父子关系以树形层级展示。
 
 **快捷键：**
 
@@ -563,7 +563,6 @@ RECORD-ID            PID    STATUS       EVENTS   START                INTENT
 | `prev` / `p` | 后退一个事件 |
 | `goto <seq_num>` | 按序列号跳转到事件 |
 | `list` / `l` | 显示当前位置附近的事件 |
-| `diff <seq1> <seq2>` | 比较两个时间点的上下文（仅限录制） |
 | `fork` | 从当前位置分叉：`append`、`show`、`continue`、`cancel`。`continue` 需要 daemon 正在运行 |
 | `info` / `i` | 显示录制摘要 |
 | `quit` / `q` | 退出回放 |
@@ -1086,7 +1085,7 @@ AGENT                REPUTATION  CONNECTIONS
 code-analyst               0.85            3
 
 EDGES:
-FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
+AGENT                AGENT                SPAWN  MSG  TOTAL  REINFORCED
 code-analyst         test-writer              5    2      7  *
 ```
 
@@ -1283,7 +1282,7 @@ Feature flag 始终按字母序列出。
 
 **子命令：`rnix mcp reload`**
 
-重新解析 `mcp.yaml` 并在不重启的情况下替换 daemon 的 MCP 服务器注册表。编辑 `mcp.yaml`（新增/删除/重新配置服务器）后运行此命令，让 `mcp test` 和后续挂载立即看到变更。它仅刷新查找表——已挂载的服务器不受影响。与 `mcp test` 一样，该命令**要求 daemon 处于运行状态**，因此 daemon 未运行时以 `1` 退出。损坏的 `mcp.yaml` 会保留原有注册表不变并报告解析错误。
+重新解析 `mcp.yaml` 并在不重启的情况下替换 daemon 的 MCP 服务器注册表。编辑 `mcp.yaml`（新增/删除/重新配置服务器）后运行此命令，让 `mcp test` 和之后启动的智能体使用新配置。已挂载的服务器不受影响。与 `mcp test` 一样，该命令**要求 daemon 处于运行状态**，因此 daemon 未运行时以 `1` 退出。损坏的 `mcp.yaml` 会保留原有注册表不变并报告解析错误。
 
 ```
 用法：rnix mcp reload

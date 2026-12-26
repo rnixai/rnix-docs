@@ -15,7 +15,7 @@
 
 **Output Mode Priority:** `--json` > `--quiet` > `--verbose` > default
 
-These flags are accepted by all subcommands. `rnix daemon`, `rnix config show` and `rnix heartbeat status` always print text, even with `--json`. With `--quiet`, `rnix -i` prints nothing; check its exit code.
+These flags are accepted by all subcommands. With `--quiet`, `rnix -i` prints nothing; check its exit code.
 
 `rnix --version` prints the version, and `rnix completion <bash|zsh|fish|powershell>` prints a shell completion script.
 
@@ -381,7 +381,7 @@ Arguments: None
 **Behavior:**
 
 1. **Global init** — Creates `~/.config/rnix/` with subdirectories `agents/`, `skills/`, extracts embedded agents and skills, generates default `providers.yaml`, `config.yaml` and `init.yaml`
-2. **Project init** — Creates `.rnix/` in the current working directory with subdirectories `agents/`, `skills/`, `data/`, `state/`, and a stub `config.yaml`
+2. **Project init** — Creates `.rnix/` in the current working directory with subdirectories `agents/`, `skills/`, `data/` and `state/`
 
 If the directories already exist, the corresponding step is skipped with a message.
 
@@ -402,7 +402,7 @@ Usage: rnix top
 Arguments: None
 ```
 
-**Display:** Full-screen alternate-screen TUI with a summary bar (active count, total tokens, uptime) and a process table showing PID, PPID, STATE, AGENT, TOKENS, and ELAPSED columns. Processes are displayed as a tree hierarchy based on parent-child relationships.
+**Display:** Full-screen alternate-screen TUI with a summary bar (active count, total tokens, uptime) and a process table showing PID, PPID, STATE, SKILLS, TOKENS, and ELAPSED columns. Processes are displayed as a tree hierarchy based on parent-child relationships.
 
 **Keybindings:**
 
@@ -563,7 +563,6 @@ Arguments: <record-id|uuid> — Recording identifier or process UUID (exactly 1 
 | `prev` / `p` | Backward one event |
 | `goto <seq_num>` | Jump to event by sequence number |
 | `list` / `l` | Show events around current position |
-| `diff <seq1> <seq2>` | Compare context at two time points (recordings only) |
 | `fork` | Fork from the current position: `append`, `show`, `continue`, `cancel`. `continue` needs a running daemon |
 | `info` / `i` | Show recording summary |
 | `quit` / `q` | Exit replay |
@@ -1086,7 +1085,7 @@ AGENT                REPUTATION  CONNECTIONS
 code-analyst               0.85            3
 
 EDGES:
-FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
+AGENT                AGENT                SPAWN  MSG  TOTAL  REINFORCED
 code-analyst         test-writer              5    2      7  *
 ```
 
@@ -1283,7 +1282,7 @@ Arguments: <name> — Mounted MCP server name (exactly 1 argument)
 
 **Subcommand: `rnix mcp reload`**
 
-Re-parse `mcp.yaml` and swap the daemon's MCP server registry without a restart. Run this after editing `mcp.yaml` (adding / removing / re-configuring a server) so `mcp test` and future mounts see the change immediately. It refreshes the lookup table only — already-mounted servers are left untouched. Like `mcp test`, this **requires the daemon to be running**, so daemon-down exits `1`. A bad `mcp.yaml` leaves the previous registry intact and reports the parse error.
+Re-parse `mcp.yaml` and swap the daemon's MCP server registry without a restart. Run this after editing `mcp.yaml` (adding / removing / re-configuring a server) so that `mcp test` and agents started afterwards use the change. Already-mounted servers are left untouched. Like `mcp test`, this **requires the daemon to be running**, so daemon-down exits `1`. A bad `mcp.yaml` leaves the previous registry intact and reports the parse error.
 
 ```
 Usage: rnix mcp reload

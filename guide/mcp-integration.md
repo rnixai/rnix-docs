@@ -174,7 +174,7 @@ rnix mcp logs github
 
 ### `rnix mcp reload`
 
-Reads the global `mcp.yaml` again so that `rnix mcp test` can check new or changed servers. Servers that are already mounted are not affected. For agents to use the changes, restart the daemon.
+Reads the global `mcp.yaml` again. `rnix mcp test` and agents started afterwards use the new configuration. Servers that are already mounted are not affected.
 
 ### `rnix check mcp`
 

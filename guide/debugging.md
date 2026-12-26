@@ -92,7 +92,7 @@ The process must be running, and only one gdb session per process is possible. W
 | | `break quality --eval <text>` | When a response does **not** contain the text |
 | **Budget** | `break budget 5000` | Once, when the process has used this many tokens |
 
-The pattern and the text must be a single word without spaces.
+The pattern and the text may contain spaces, with or without quotes around them.
 
 ```
 gdb> break syscall Write

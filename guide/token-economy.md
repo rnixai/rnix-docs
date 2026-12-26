@@ -96,7 +96,7 @@ The check runs when the node is done and does not stop or fail it. A node that f
 
 ## Agent Reputation
 
-Rnix records every run of a named agent, successful if the exit code is 0. A Compose node with an `sla` adds a second record: whether it met the SLA.
+Rnix records every run of a named agent, successful if the exit code is 0. For a Compose node with an `sla`, the run counts as successful if it met the SLA.
 
 ```bash
 $ rnix reputation code-analyst

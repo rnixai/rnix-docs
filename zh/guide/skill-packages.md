@@ -92,7 +92,7 @@ rnix skill update code-analysis --json       # JSON 输出
 |----|------|------|
 | `NAME` | SKILL.md frontmatter `name` | Skill 标识符 |
 | `VERSION` | `.registry.yaml` | 从 Registry 安装的 skill 的版本 |
-| `SOURCE` | `builtin` / `community` | `community` = 从 Registry 安装；`builtin` = 其余全部，包括你自己写的 skill |
+| `SOURCE` | `local` / `community` | `community` = 从 Registry 安装；`local` = 其余全部，包括 rnix 自带的和你自己写的 skill |
 | `SCOPE` | `project` / `user` | 胜出副本的 scope |
 | `NAMESPACE` | `native` / `agents` | 胜出副本的 namespace |
 | `DESCRIPTION` | SKILL.md frontmatter `description` | 截断至 40 字符 |

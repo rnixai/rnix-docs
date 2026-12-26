@@ -644,7 +644,8 @@ All errors follow the OpenAI error format:
 | `401` | `invalid_api_key` | Key missing or wrong |
 | `403` | `forbidden_host`, `forbidden_origin` | Request for another host name, or from another website |
 | `404` | `model_not_found` | Provider not found |
-| `502` | `upstream_error` | The provider returned an error or an empty response, or did not answer in time |
+| `502` | `upstream_error` | The provider returned an error or an empty response |
+| `504` | `timeout` | The provider did not answer in time |
 
 An error in the middle of a stream is sent as a `data:` event with the code `stream_error`.
 

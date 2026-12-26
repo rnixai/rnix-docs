@@ -174,7 +174,7 @@ rnix mcp logs github
 
 ### `rnix mcp reload`
 
-重新读取全局 `mcp.yaml`，使 `rnix mcp test` 可以检查新增或修改的服务器。已挂载的服务器不受影响。要让智能体使用新配置，请重启 daemon。
+重新读取全局 `mcp.yaml`。`rnix mcp test` 和之后启动的智能体会使用新配置，已挂载的服务器不受影响。
 
 ### `rnix check mcp`
 

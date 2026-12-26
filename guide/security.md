@@ -158,9 +158,9 @@ Profiles: 2
 Active Monitors: 3
 Threat Memory: 1 signatures
 
-AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED
-code-analyst              12           85.3 tok/s         42.1s  2026-03-10
-doc-writer                 8           60.7 tok/s          1.5m  2026-03-12
+AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED  PROJECT
+code-analyst              12        85.3 tok/s           42.1s  2026-03-10    my-app-1a2b3c4d
+doc-writer                 8        60.7 tok/s            1.5m  2026-03-12    my-app-1a2b3c4d
 
 ALERTS (1):
   PID 7: syscall_freq - Open count 40 exceeds baseline 8.0 by 5.0x (2026-03-13 10:42:07)
@@ -218,12 +218,12 @@ doc-writer                 0.75            1
 security-scanner           0.90            1
 
 EDGES:
-FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
+AGENT                AGENT                SPAWN  MSG  TOTAL  REINFORCED
 code-analyst         security-scanner         6    1      7  *
 code-analyst         doc-writer               2    0      2
 
 REINFORCED PATHS (1):
-  code-analyst -> security-scanner (7 interactions)
+  code-analyst <-> security-scanner (7 interactions)
 ```
 
 Edges have no direction: each pair is listed once, in alphabetical order. A path is marked as reinforced after `reinforcement_threshold` interactions. The topology is for observation; the counts also feed the similarity matrix.

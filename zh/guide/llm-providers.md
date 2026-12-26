@@ -646,7 +646,8 @@ curl http://localhost:8080/v1/chat/completions \
 | `401` | `invalid_api_key` | 缺少 key 或 key 错误 |
 | `403` | `forbidden_host`、`forbidden_origin` | 请求使用其他主机名，或来自其他网站 |
 | `404` | `model_not_found` | 提供商不存在 |
-| `502` | `upstream_error` | 提供商返回错误或空响应，或未按时响应 |
+| `502` | `upstream_error` | 提供商返回错误或空响应 |
+| `504` | `timeout` | 提供商未按时响应 |
 
 流式响应中途出错时，会发送一个 `data:` 事件，错误码为 `stream_error`。
 
