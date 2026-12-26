@@ -1,187 +1,219 @@
 # Compose Orchestration
 
-Define multi-agent DAG workflows in YAML. The Compose engine handles dependency resolution, parallel scheduling, result passing, token budget pools, and SLA contracts.
+Define multi-agent workflows in YAML. Compose starts each agent as soon as the agents it depends on are done, passes results on, and can limit tools, tokens, and time per agent.
 
 ---
 
 ## Quick Start
 
 ```yaml
-# compose.yaml
+# .rnix/compose.yaml
 version: "1.0"
 intent: "Code review workflow"
-model: "deepseek-flash"
 
 agents:
   analyzer:
-    intent: "Analyze code quality of kernel/kernel.go"
+    intent: "Analyze the code quality of kernel/kernel.go"
     agent: "code-analyst"
-  doc-gen:
-    intent: "Generate improvement documentation"
+  security:
+    intent: "Look for security problems in kernel/kernel.go"
+  report:
+    intent: "Write one report from both analyses"
     depends_on:
       analyzer: completed
-  checker:
-    intent: "Verify analysis quality"
-    depends_on:
-      doc-gen: completed
+      security: completed
 ```
 
 ```bash
 $ rnix compose up
-compose | Code review workflow | starting
-[layer 1/3] analyzer   PID 5 | completed | 3.8s | 1,450 tokens ✓
-[layer 2/3] doc-gen    PID 6 | completed | 4.2s | 1,180 tokens ✓
-[layer 3/3] checker    PID 7 | completed | 2.5s | 890 tokens ✓
-compose | completed | 3/3 agents | 10.5s | 3,520 tokens
+[compose] Starting orchestration: "Code review workflow"
+...
+[compose] Orchestration complete
+
+  Agent            Status     Exit   Tokens   Duration
+  ──────────────── ────────── ────── ──────── ────────
+  analyzer         done       0      1.2k     3.8s
+  security         done       0      900      3.1s
+  report           done       0      1.1k     2.5s
+
+  Total: 3 agents | 3 succeeded | 0 failed | 0 skipped
+  Tokens: 3.2k | Duration: 6.3s
 ```
+
+The file is `.rnix/compose.yaml` unless you name another one with `-f`.
 
 ---
 
-## DAG Scheduling
-
-The engine automatically:
-
-1. **Parses dependency graph** — builds DAG from `depends_on`
-2. **Topological sort** — determines execution layers
-3. **Parallel execution** — agents in the same layer run concurrently
-4. **Result injection** — upstream output injected into downstream context
-
-```
-analyzer ──→ doc-gen ──→ checker      # Linear
-    A ←─ C ─→ B                       # C blocks both; A, B parallel after C
-```
+## Scheduling
 
 ```mermaid
 graph LR
-    analyzer --> doc-gen --> checker
+    analyzer --> report
+    security --> report
 
     style analyzer fill:#e1f5fe
-    style doc-gen fill:#e8f5e9
-    style checker fill:#fff3e0
+    style security fill:#e1f5fe
+    style report fill:#e8f5e9
 ```
 
+- An agent starts as soon as every agent in its `depends_on` has completed. Agents without a dependency on each other run at the same time.
+- `max_parallel` limits how many agents run at once. The default is no limit.
+- When an agent fails, the agents that depend on it, directly or indirectly, are **skipped**. Independent branches go on.
+
+### Results of Upstream Agents
+
+An agent gets the output of its **direct** dependencies in its system prompt, up to 20,000 characters for each:
+
+```
+## Upstream Agent Output
+### analyzer output:
+<the final answer of analyzer>
+```
+
+To use the result of an earlier agent as well, list it in `depends_on`.
+
 ---
 
-## Agent Fields
+## File Reference
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `intent` | string | Task description |
-| `agent` | string | Named agent definition (optional) |
-| `model` | string | Model override |
-| `provider` | string | Provider override |
-| `depends_on` | map | `<upstream>: completed` |
-| `timeout` | duration | Execution timeout |
-| `max_retries` | int | Retry on failure |
-| `budget` | int | Token budget (drawn from pool) |
-| `priority` | string | `high` / `normal` / `low` |
+### Top Level
+
+| Field | Description |
+|-------|-------------|
+| `version` | Required, `"1.0"` |
+| `intent` | Required. Describes the workflow |
+| `agents` | Required. Map of node name to node |
+| `model`, `provider`, `reasoning_effort` | Defaults for all nodes |
+| `tools` | Tool limit for nodes without their own `tools` |
+| `token_budget` | Tokens shared by all nodes, see [Token Budget](#token-budget) |
+| `max_parallel` | How many nodes may run at once; `0` or unset means no limit |
+
+### Nodes
+
+| Field | Description |
+|-------|-------------|
+| `intent` | Required. The task |
+| `agent` | Agent definition to use. Without it, an agent with the name of the node is used if there is one |
+| `model`, `provider`, `reasoning_effort` | Override the defaults |
+| `depends_on` | Map of `<node>: completed` |
+| `skills` | Skills loaded in addition to those of the agent. They add instructions and do not change which tools it may use. A skill that is not installed fails the node |
+| `tools` | The only tools the node may use, see [Tool Limits](#tool-limits) |
+| `max_tokens` | Token limit. The node suspends itself when it is reached |
+| `timeout_ms` | Time limit for the whole run of the node, pauses included. A node that is not done by then is stopped and counts as failed |
+| `priority` | `high`, `normal` or `low`: its share of `token_budget` |
+| `candidates` | Agent names to choose from. The one with the best record runs, see `rnix reputation` |
+| `sla` | Expectations that are checked afterwards, see [SLA](#sla) |
+
+::: warning Unknown fields are errors
+A misspelled or unknown field stops the file from loading. Names that start with `x-` are yours to use, for example for YAML anchors. `context_budget` never had an effect; use `max_tokens`.
+:::
 
 ---
 
-## Token Budget Pools
-
-Assign a shared token budget across the workflow:
+## Tool Limits
 
 ```yaml
-budget_pool:
-  total: 50000
-  allocation: priority    # priority | equal | proportional
-
+version: "1.0"
+intent: "Review without changing anything"
+tools: [Read, Grep, Glob]
 agents:
-  critical-agent:
-    budget: 20000
-    priority: high
-  helper-agent:
-    budget: 5000
-    priority: low
+  reviewer:
+    intent: "Review the changes in ./src"
+  fixer:
+    intent: "Fix what the reviewer found"
+    tools: [Read, Edit, Bash]
+    depends_on:
+      reviewer: completed
 ```
 
-When agents compete for limited budget, high-priority agents get preference. See [Token Economy](/guide/token-economy).
+A limit can only take tools away: what the agent definition does not allow stays forbidden, and sub-agents inherit the limit. An unknown tool name is an error.
+
+CLI providers such as claude and codex run their own tools and are **not** bound by it.
 
 ---
 
-## SLA Contracts
-
-Define quality expectations between agents:
+## Token Budget
 
 ```yaml
+version: "1.0"
+intent: "Analysis on a budget"
+token_budget: 50000
+agents:
+  critical:
+    intent: "Analyze the core module"
+    priority: high
+  helper:
+    intent: "Summarize the README"
+    priority: low
+    max_tokens: 5000
+```
+
+The budget is divided among the nodes by priority before they start. A node with its own `max_tokens` gets the smaller of the two. See [Token Economy](/guide/token-economy).
+
+---
+
+## SLA
+
+```yaml
+version: "1.0"
+intent: "Analysis with expectations"
 agents:
   analyzer:
-    intent: "Analyze code"
-    contract:
-      output_quality: "Must contain at least 3 actionable items"
+    intent: "List the problems in ./src as JSON"
+    candidates: [code-analyst, reviewer]
+    sla:
       max_tokens: 3000
-      timeout: 30s
-      sla_level: gold
+      max_duration_ms: 30000
+      output_format: json    # json or markdown
 ```
 
-Post-execution SLA evaluation feeds into the [Reputation System](/guide/token-economy).
+The SLA is checked when the node is done. The verdict appears in the summary and counts towards the record of the agent, which is what `candidates` goes by. Missing it does not fail the node; use `max_tokens` and `timeout_ms` for hard limits.
 
 ---
 
-## Result Injection
+## When a Node Fails
 
-Upstream agent output is automatically injected into downstream agent context. When agent B depends on agent A, A's final result is prepended to B's system prompt as a tool message:
+| Situation | Result |
+|-----------|--------|
+| Exit code other than 0 | Node failed, dependent nodes skipped |
+| `timeout_ms` exceeded | Process stopped, node failed |
+| Token limit or full context | Node suspended; it can be continued |
 
-```
-[Upstream Result from analyzer]
----
-<analyzer's output here>
----
-```
+Failed nodes are not retried on their own. The summary shows the reason, and the command to continue a suspended node. Continue with:
 
-This allows downstream agents to build on upstream results without explicit plumbing.
-
-## Error Handling
-
-| Scenario | Behavior |
-|----------|----------|
-| Agent fails (exit code 1) | Downstream agents are cancelled, workflow marked as failed |
-| Agent timeout | Configured `timeout` exceeded → agent killed with SIGTERM |
-| Agent exceeds budget | Exit code 2, treated same as failure |
-| All retries exhausted | Agent marked permanently failed, downstream cancelled |
-
-Set `max_retries` to automatically retry failed agents:
-
-```yaml
-agents:
-  flaky-analyzer:
-    intent: "Analyze code"
-    max_retries: 3    # retry up to 3 times on failure
+```bash
+rnix compose resume --node analyzer
 ```
 
-## Compose File Reference
+This continues the process of the node from its history and then runs the nodes that depend on it. Completed nodes do not run again.
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `version` | string | — | Compose spec version (`"1.0"`) |
-| `intent` | string | — | Workflow description (shown in CLI output) |
-| `model` | string | — | Default model for all agents |
-| `budget_pool` | object | — | Shared token budget configuration |
-| `agents` | map | — | Agent definitions (key = agent name) |
-
-### Budget Pool Fields
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `total` | int | — | Total token budget across all agents |
-| `allocation` | string | `priority` | Allocation strategy: `priority`, `equal`, or `proportional` |
+| Flag | Description |
+|------|-------------|
+| `--node` | Node to resume (required) |
+| `--fork` | Continue in a new process and keep the original |
+| `--from-step <n>` | Drop the history after step `n` first |
+| `--dry-run` | Show the plan only |
+| `--wait-timeout <d>` | Give up waiting after this duration |
 
 ---
 
 ## Commands
 
 ```bash
-rnix compose up              # Start workflow
-rnix compose up --json       # JSON output
-rnix compose down            # Stop all agents and cleanup
+rnix compose up                    # Run .rnix/compose.yaml
+rnix compose up -f my-flow.yaml    # Run another file
+rnix compose up --json             # JSON output
+rnix compose down                  # Stop the agents started from this file
+rnix compose resume --node <name>  # Continue a failed or suspended node
 ```
+
+`rnix compose down` and `resume` only touch processes started from the same compose file.
 
 ---
 
 ## Related Documentation
 
 - [AgentShell](/guide/agentshell) — Scripting-based orchestration
-- [Intent System](/guide/intent-system) — Declarative intent decomposition
-- [Token Economy](/guide/token-economy) — Budget pools and reputation
+- [Intent System](/guide/intent-system) — Let an LLM plan the sub-tasks
+- [Token Economy](/guide/token-economy) — Budgets and reputation
 - [Monitoring](/guide/monitoring) — rnix top for real-time process view

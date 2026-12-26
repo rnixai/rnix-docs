@@ -1,182 +1,202 @@
 # AgentShell 脚本
 
-AgentShell 是 Rnix 的脚本语言，用于编排智能体工作流。它提供管道、变量、控制结构、函数、并行执行和模块导入功能。
+AgentShell 是 Rnix 编排智能体的脚本语言，支持管道、变量、条件、循环、函数和并行执行。
 
 ---
 
 ## 快速示例
 
 ```bash
-# 管道：链式连接智能体
-spawn "Analyze code" --agent=analyst | spawn "Generate docs"
+# 串联智能体
+spawn "Analyze ./src/main.go" --agent=analyst | spawn "Write documentation from the analysis"
 
-# 变量
-export TARGET=./src/main.go
-spawn "Analyze $TARGET" --agent=analyst
-
-# 条件判断
-result = spawn "Check code quality" --agent=analyst
-if $result.exitcode == 0
-  spawn "Generate passing report"
+# 保存结果并据此处理
+check = spawn "Check the code quality of ./src" --agent=analyst
+if $check.exitcode == 0
+  spawn "Write a report from this: $check"
 else
-  spawn "Generate fix plan"
+  spawn "Find out why the check failed"
 end
 
-# 并行执行
-parallel {
-  spawn "Analyze frontend" --agent=analyst
-  spawn "Analyze backend" --agent=analyst
-  spawn "Check dependencies"
-}
+# 同时运行多个智能体
+parallel
+  spawn "Analyze the frontend" --agent=analyst
+  spawn "Analyze the backend" --agent=analyst
+end
+```
+
+单条语句或管道不用写成文件：
+
+```bash
+rnix -i 'spawn "Analyze ./src" | spawn "Write documentation"'
 ```
 
 ---
 
-## 管道语法
+## spawn
 
-`|` 运算符将智能体的输出连接到下一个智能体的输入：
+`spawn "<意图>"` 启动一个智能体并等它结束。参数用 `=` 连接：
+
+| 参数 | 说明 |
+|------|------|
+| `--agent=<name>` | 智能体定义 |
+| `--model=<name>`、`--provider=<name>` | 模型和 provider |
+| `--fallback-model=<name>`、`--fallback-provider=<name>` | 首选不可用时使用 |
+| `--effort=<level>` | 推理强度，原样传给 provider |
+| `--tools=<A,B>` | 智能体只能使用这些工具，例如 `--tools=Read,Grep`。子智能体会继承限制；CLI provider 不受约束 |
+| `--result-last-line` | 只保留回答里最后一个非空行 |
+
+值里有空格时加引号：`--model="my model"`。
+
+### 保存结果
+
+写成 `name = spawn ...` 时，智能体失败脚本也会继续，所以要自己检查退出码：
+
+| 写法 | 内容 |
+|------|------|
+| `$name`、`${name}`、`$name.result` | 回答 |
+| `$name.exitcode` | 成功时为 `0` |
+
+后两种写在字符串里时要加花括号：`${name.exitcode}`。
+
+### 智能体失败时
+
+**没有**赋值给变量的 `spawn` 或管道失败时，脚本结束，在循环、函数和 `source` 的文件里也一样。`on-error` 会改为运行另一个智能体，它成功后脚本继续：
 
 ```bash
-spawn "Analyze code" | spawn "Generate docs" | spawn "Quality check"
+spawn "Run the migration" on-error spawn "Undo the migration and explain what went wrong"
 ```
-
-每个 `|` 创建一个管道，前一个智能体的输出作为 `[PIPE_INPUT]` 注入下一个智能体的上下文。底层实现为 VFS 管道（`kern.Pipe`）。
 
 ---
 
-## 变量与环境
+## 管道
 
 ```bash
-# 定义变量
-export PROJECT_DIR=./src
-export MODEL=haiku
-
-# 在意图中使用（字符串插值）
-spawn "Analyze ${PROJECT_DIR}/main.go with focus on security"
-
-# 传递给 spawn 的智能体
-spawn "Analyze code" --model=$MODEL
+spawn "Analyze ./src" | spawn "Write documentation" | spawn "Check the text"
 ```
 
-变量作用域限于当前脚本。子智能体会继承环境。
+前一个智能体的结果会放在后一个的意图前面：
+
+```
+[PIPE_INPUT]
+<result of the previous agent>
+[/PIPE_INPUT]
+
+<intent of this agent>
+```
+
+某个智能体失败时，后面的不再运行。
+
+---
+
+## 变量
+
+```bash
+export TARGET=./src/main.go
+export MODEL="haiku"
+spawn "Analyze ${TARGET} for security problems" --model=$MODEL
+```
+
+- `export NAME=value` 的 `=` 两边不能有空格。你的 shell 里的环境变量也可以直接用。
+- `$NAME` 和 `${NAME}` 可以用在意图和参数值里。要写美元符号本身，用 `\$`。
+- `spawn` 里用到没定义的变量会报错。
 
 ---
 
 ## 控制结构
 
-### if / else / end
+代码块都以 `end` 结束。条件用 `==` 或 `!=` 比较，左边必须是变量，右边有空格时加引号。没有算术运算，也没有 `break`。
+
+### if / else
 
 ```bash
-result = spawn "Check for vulnerabilities" --agent=security
-if $result.exitcode == 0
-  spawn "Generate security report: all clear"
+review = spawn "Review ./src. Answer PASS or FAIL in the last line" --result-last-line
+if $review == PASS
+  spawn "Write the release notes"
 else
-  spawn "Generate vulnerability fix plan" on-error spawn "Log failure"
+  spawn "Fix the problems in ./src"
 end
 ```
 
-### on-error（内联错误处理）
-
-```bash
-spawn "Risky operation" on-error spawn "Handle failure gracefully"
-```
-
-如果第一个 spawn 失败，`on-error` 处理器会自动执行。
-
-### for 循环
+### for
 
 ```bash
 files = ["main.go", "server.go", "handler.go"]
 for file in $files
   spawn "Analyze ./src/${file}" --agent=analyst
 end
-```
 
-### while 循环
-
-```bash
-attempts = 0
-while $attempts < 3
-  result = spawn "Attempt fix" --agent=fixer
-  if $result.exitcode == 0
-    break
-  end
-  attempts = $attempts + 1
+for lang in en de fr
+  spawn "Translate README.md to ${lang}"
 end
 ```
+
+### while
+
+```bash
+export STATUS=PENDING
+while $STATUS != DONE
+  check = spawn "Is the deployment finished? Answer DONE or PENDING in the last line" --result-last-line
+  export STATUS=$check
+  sleep 30s
+end
+```
+
+`while` 循环超过 10,000 轮会报错结束。
 
 ---
 
 ## 函数
 
-定义可复用的逻辑：
-
 ```bash
-fn analyze(target, focus) {
-  result = spawn "Analyze ${target} focusing on ${focus}" --agent=analyst
-  return $result
-}
-
-# 调用函数
-report = analyze("./src/main.go", "security")
-analyze("./src/server.go", "performance")
-```
-
----
-
-## 数据结构
-
-### 数组
-
-```bash
-targets = ["main.go", "server.go", "handler.go"]
-count = len($targets)
-first = $targets[0]
-
-# 追加
-append($targets, "utils.go")
-
-# 遍历
-for t in $targets
-  spawn "Process ${t}"
+fn analyze(target, focus)
+  report = spawn "Analyze ${target}, focus on ${focus}" --agent=analyst
+  return $report
 end
+
+security = analyze("./src/main.go", "security")
+spawn "Summarize: ${security}"
 ```
 
-### Map
-
-```bash
-config = {"model": "deepseek-flash", "budget": 5000}
-model = $config["model"]
-```
+函数要定义在文件的最外层，用 `return` 返回一个值。
 
 ---
 
-## Spawn 返回值捕获
-
-将智能体输出捕获到变量中：
+## 数组和映射
 
 ```bash
-result = spawn "Analyze code" --agent=analyst
-echo $result.output       # 智能体的文本输出
-echo $result.exitcode     # 退出码（0/1/2）
-echo $result.tokens       # 消耗的 token 数
-echo $result.pid          # 进程 ID
+files = ["main.go", "server.go"]
+append($files, "utils.go")
+files[0] = "cmd/main.go"
+count = len($files)
+spawn "Start with ${files[0]}, one of ${count} files"
+
+config = {model: "haiku", focus: "performance"}
+config.focus = "security"
+names = keys($config)
+spawn "Analyze ./src, focus on ${config.focus}" --model=${config.model}
 ```
+
+| 函数 | 结果 |
+|------|------|
+| `len($x)` | 元素个数，字符串则为字符数 |
+| `append($array, value)` | 添加一个元素 |
+| `keys($map)` | 由所有键组成的数组 |
 
 ---
 
 ## 并行执行
 
-并发运行多个智能体：
-
 ```bash
-parallel {
-  spawn "Analyze frontend" --agent=analyst
-  spawn "Analyze backend" --agent=analyst
-  spawn "Check dependencies"
-}
-# 所有 spawn 完成后继续执行后续代码
+parallel
+  front = spawn "Analyze the frontend"
+  back = spawn "Analyze the backend" on-error spawn "Summarize what is known about the backend"
+  spawn "Collect the numbers" | spawn "Draw a table from them"
+end
+spawn "Compare. Frontend: ${front} Backend: ${back}"
 ```
+
+`parallel` 块里只能写 `spawn` 和管道，全部结束后脚本才继续。没有赋值给变量的任务失败时，脚本后面的部分照常运行，但最后算作失败。
 
 ---
 
@@ -184,60 +204,61 @@ parallel {
 
 | 命令 | 说明 |
 |------|------|
-| `wait <pid>` | 等待指定进程 |
-| `sleep <duration>` | 延迟（如 `sleep 5s`） |
-| `exit <code>` | 以指定退出码退出脚本 |
-| `echo <text>` | 输出文本 |
-| `source <file>` | 导入另一个脚本 |
+| `wait <pid>` | 等待一个进程 |
+| `sleep <时长>` | 暂停，例如 `sleep 5s`、`sleep 2m` |
+| `exit <code>` | 结束脚本，非 0 表示失败 |
+| `source <file>` | 在这里运行另一个脚本 |
 
 ---
 
 ## 脚本文件
 
-将脚本保存为 `.ash` 文件并执行：
+```bash
+#!/usr/bin/env -S rnix run
+# review.ash
+
+analysis = spawn "Analyze ${RNIX_ARG_0}" --agent=analyst
+if $analysis.exitcode != 0
+  exit 1
+end
+spawn "Write improvements for this analysis: ${analysis}" | spawn "Check the text for mistakes"
+```
 
 ```bash
-#!/usr/bin/env rnix run
-# review-pipeline.ash
+rnix run review.ash ./src/main.go
 
-export TARGET=$1
-result = spawn "Analyze ${TARGET}" --agent=analyst
-if $result.exitcode == 0
-  spawn "Generate improvement docs based on analysis" | spawn "Quality check"
-else
-  spawn "Log analysis failure for ${TARGET}"
+chmod +x review.ash
+./review.ash ./src/main.go
+```
+
+参数放在 `RNIX_ARG_0`、`RNIX_ARG_1`……里，全部参数在 `RNIX_ARGS` 里。`RNIX_SCRIPT_FILE` 和 `RNIX_SCRIPT_DIR` 是脚本的位置。
+
+按 Ctrl+C 会暂停脚本，Rnix 会打印继续它的命令 `rnix resume <uuid>`。
+
+### 拆分脚本
+
+```bash
+# lib/helpers.ash
+fn analyze(target)
+  report = spawn "Analyze ${target}" --agent=analyst
+  return $report
 end
 ```
 
 ```bash
-$ rnix run review-pipeline.ash ./src/main.go
-# 或使用 shebang：
-$ chmod +x review-pipeline.ash
-$ ./review-pipeline.ash ./src/main.go
-```
-
----
-
-## 模块系统
-
-通过导入脚本实现代码复用：
-
-```bash
-# lib/helpers.ash
-fn analyze(target) {
-  return spawn "Analyze ${target}" --agent=analyst
-}
-
 # main.ash
 source "lib/helpers.ash"
-result = analyze("./src/main.go")
+report = analyze("./src/main.go")
+spawn "Write a summary of ${report}"
 ```
+
+相对路径从写有 `source` 的文件所在目录算起。各文件共用变量。
 
 ---
 
 ## 相关文档
 
-- [Compose 编排](/zh/guide/compose) — 基于 YAML 的 DAG 工作流
-- [Intent 系统](/zh/guide/intent-system) — 声明式意图分解
-- [Agent 与 Skill](/zh/guide/agents-and-skills) — Agent 配置
+- [Compose 编排](/zh/guide/compose) — 用 YAML 定义工作流
+- [意图系统](/zh/guide/intent-system) — 由 LLM 规划子任务
+- [智能体与技能](/zh/guide/agents-and-skills) — 智能体配置
 - [参考手册](/zh/reference/) — 完整的 CLI 命令参考

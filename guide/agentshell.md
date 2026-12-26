@@ -1,182 +1,202 @@
 # AgentShell Scripting
 
-AgentShell is Rnix's scripting language for orchestrating agent workflows. It provides pipes, variables, control structures, functions, parallel execution, and modular imports.
+AgentShell is the scripting language of Rnix for agent workflows: pipes, variables, conditions, loops, functions, and parallel execution.
 
 ---
 
 ## Quick Examples
 
 ```bash
-# Pipe: chain agents
-spawn "Analyze code" --agent=analyst | spawn "Generate docs"
+# Chain agents
+spawn "Analyze ./src/main.go" --agent=analyst | spawn "Write documentation from the analysis"
 
-# Variables
-export TARGET=./src/main.go
-spawn "Analyze $TARGET" --agent=analyst
-
-# Conditional
-result = spawn "Check code quality" --agent=analyst
-if $result.exitcode == 0
-  spawn "Generate passing report"
+# Keep a result and act on it
+check = spawn "Check the code quality of ./src" --agent=analyst
+if $check.exitcode == 0
+  spawn "Write a report from this: $check"
 else
-  spawn "Generate fix plan"
+  spawn "Find out why the check failed"
 end
 
-# Parallel execution
-parallel {
-  spawn "Analyze frontend" --agent=analyst
-  spawn "Analyze backend" --agent=analyst
-  spawn "Check dependencies"
-}
+# Run agents at the same time
+parallel
+  spawn "Analyze the frontend" --agent=analyst
+  spawn "Analyze the backend" --agent=analyst
+end
+```
+
+A single statement or pipeline also works without a file:
+
+```bash
+rnix -i 'spawn "Analyze ./src" | spawn "Write documentation"'
 ```
 
 ---
 
-## Pipe Syntax
+## spawn
 
-The `|` operator connects agent outputs to inputs:
+`spawn "<intent>"` starts an agent and waits for it. Flags are written with `=`:
+
+| Flag | Description |
+|------|-------------|
+| `--agent=<name>` | Agent definition |
+| `--model=<name>`, `--provider=<name>` | Model and provider |
+| `--fallback-model=<name>`, `--fallback-provider=<name>` | Used when the first one is not available |
+| `--effort=<level>` | Reasoning effort, passed on to the provider |
+| `--tools=<A,B>` | The only tools the agent may use, for example `--tools=Read,Grep`. Sub-agents inherit the limit. CLI providers are not bound by it |
+| `--result-last-line` | Keep only the last line of the answer that is not empty |
+
+Quote values that contain spaces: `--model="my model"`.
+
+### Keeping the Result
+
+With `name = spawn ...` the script goes on even if the agent fails, so check the exit code:
+
+| Expression | Value |
+|------------|-------|
+| `$name`, `${name}`, `$name.result` | The answer |
+| `$name.exitcode` | `0` if the agent succeeded |
+
+Inside of strings, write the last two with braces: `${name.exitcode}`.
+
+### When an Agent Fails
+
+A failed `spawn` or pipeline **without** a variable ends the script, also inside of loops, functions, and sourced files. `on-error` runs another agent instead; the script goes on if that one succeeds:
 
 ```bash
-spawn "Analyze code" | spawn "Generate docs" | spawn "Quality check"
+spawn "Run the migration" on-error spawn "Undo the migration and explain what went wrong"
 ```
-
-Each `|` creates a pipe where the previous agent's output becomes `[PIPE_INPUT]` in the next agent's context. The pipe is a VFS pipe (`kern.Pipe`) underneath.
 
 ---
 
-## Variables & Environment
+## Pipes
 
 ```bash
-# Define variables
-export PROJECT_DIR=./src
-export MODEL=haiku
-
-# Use in intents (string interpolation)
-spawn "Analyze ${PROJECT_DIR}/main.go with focus on security"
-
-# Pass to spawned agents
-spawn "Analyze code" --model=$MODEL
+spawn "Analyze ./src" | spawn "Write documentation" | spawn "Check the text"
 ```
 
-Variables are scoped to the current script. Child agents inherit the environment.
+Each agent gets the result of the one before it in front of its intent:
+
+```
+[PIPE_INPUT]
+<result of the previous agent>
+[/PIPE_INPUT]
+
+<intent of this agent>
+```
+
+If an agent fails, the ones after it do not run.
+
+---
+
+## Variables
+
+```bash
+export TARGET=./src/main.go
+export MODEL="haiku"
+spawn "Analyze ${TARGET} for security problems" --model=$MODEL
+```
+
+- Write `export NAME=value` without spaces around `=`. The variables of your shell are available as well.
+- `$NAME` and `${NAME}` work in intents and flag values. Use `\$` for a literal dollar sign.
+- An undefined variable in a `spawn` is an error.
 
 ---
 
 ## Control Structures
 
-### if / else / end
+Blocks end with `end`. Conditions compare with `==` or `!=` and have a variable on the left. Quote the right side if it contains spaces. There is no arithmetic and no `break`.
+
+### if / else
 
 ```bash
-result = spawn "Check for vulnerabilities" --agent=security
-if $result.exitcode == 0
-  spawn "Generate security report: all clear"
+review = spawn "Review ./src. Answer PASS or FAIL in the last line" --result-last-line
+if $review == PASS
+  spawn "Write the release notes"
 else
-  spawn "Generate vulnerability fix plan" on-error spawn "Log failure"
+  spawn "Fix the problems in ./src"
 end
 ```
 
-### on-error (inline error handling)
-
-```bash
-spawn "Risky operation" on-error spawn "Handle failure gracefully"
-```
-
-If the first spawn fails, the `on-error` handler executes automatically.
-
-### for loop
+### for
 
 ```bash
 files = ["main.go", "server.go", "handler.go"]
 for file in $files
   spawn "Analyze ./src/${file}" --agent=analyst
 end
-```
 
-### while loop
-
-```bash
-attempts = 0
-while $attempts < 3
-  result = spawn "Attempt fix" --agent=fixer
-  if $result.exitcode == 0
-    break
-  end
-  attempts = $attempts + 1
+for lang in en de fr
+  spawn "Translate README.md to ${lang}"
 end
 ```
+
+### while
+
+```bash
+export STATUS=PENDING
+while $STATUS != DONE
+  check = spawn "Is the deployment finished? Answer DONE or PENDING in the last line" --result-last-line
+  export STATUS=$check
+  sleep 30s
+end
+```
+
+A `while` loop ends with an error after 10,000 rounds.
 
 ---
 
 ## Functions
 
-Define reusable logic:
-
 ```bash
-fn analyze(target, focus) {
-  result = spawn "Analyze ${target} focusing on ${focus}" --agent=analyst
-  return $result
-}
-
-# Call functions
-report = analyze("./src/main.go", "security")
-analyze("./src/server.go", "performance")
-```
-
----
-
-## Data Structures
-
-### Arrays
-
-```bash
-targets = ["main.go", "server.go", "handler.go"]
-count = len($targets)
-first = $targets[0]
-
-# Append
-append($targets, "utils.go")
-
-# Iterate
-for t in $targets
-  spawn "Process ${t}"
+fn analyze(target, focus)
+  report = spawn "Analyze ${target}, focus on ${focus}" --agent=analyst
+  return $report
 end
+
+security = analyze("./src/main.go", "security")
+spawn "Summarize: ${security}"
 ```
 
-### Maps
-
-```bash
-config = {"model": "deepseek-flash", "budget": 5000}
-model = $config["model"]
-```
+Define functions at the top level of a file. Inside of them, `return` hands back a value.
 
 ---
 
-## Spawn Return Capture
-
-Capture agent output into variables:
+## Arrays and Maps
 
 ```bash
-result = spawn "Analyze code" --agent=analyst
-echo $result.output       # Agent's text output
-echo $result.exitcode     # Exit code (0/1/2)
-echo $result.tokens       # Tokens consumed
-echo $result.pid          # Process ID
+files = ["main.go", "server.go"]
+append($files, "utils.go")
+files[0] = "cmd/main.go"
+count = len($files)
+spawn "Start with ${files[0]}, one of ${count} files"
+
+config = {model: "haiku", focus: "performance"}
+config.focus = "security"
+names = keys($config)
+spawn "Analyze ./src, focus on ${config.focus}" --model=${config.model}
 ```
+
+| Function | Result |
+|----------|--------|
+| `len($x)` | Number of items, or of characters in a string |
+| `append($array, value)` | Adds an item |
+| `keys($map)` | The keys as an array |
 
 ---
 
 ## Parallel Execution
 
-Run multiple agents concurrently:
-
 ```bash
-parallel {
-  spawn "Analyze frontend" --agent=analyst
-  spawn "Analyze backend" --agent=analyst
-  spawn "Check dependencies"
-}
-# Block continues after ALL spawns complete
+parallel
+  front = spawn "Analyze the frontend"
+  back = spawn "Analyze the backend" on-error spawn "Summarize what is known about the backend"
+  spawn "Collect the numbers" | spawn "Draw a table from them"
+end
+spawn "Compare. Frontend: ${front} Backend: ${back}"
 ```
+
+A `parallel` block may contain only `spawn` and pipelines. The script goes on when all of them are done. If one without a variable failed, the rest of the script still runs, but the script fails in the end.
 
 ---
 
@@ -184,60 +204,61 @@ parallel {
 
 | Command | Description |
 |---------|-------------|
-| `wait <pid>` | Wait for a specific process |
-| `sleep <duration>` | Delay (e.g., `sleep 5s`) |
-| `exit <code>` | Exit script with code |
-| `echo <text>` | Print text |
-| `source <file>` | Import another script |
+| `wait <pid>` | Wait for a process |
+| `sleep <duration>` | Pause, for example `sleep 5s` or `sleep 2m` |
+| `exit <code>` | End the script. A code other than 0 means failure |
+| `source <file>` | Run another script here |
 
 ---
 
 ## Script Files
 
-Save scripts as `.ash` files and execute them:
+```bash
+#!/usr/bin/env -S rnix run
+# review.ash
+
+analysis = spawn "Analyze ${RNIX_ARG_0}" --agent=analyst
+if $analysis.exitcode != 0
+  exit 1
+end
+spawn "Write improvements for this analysis: ${analysis}" | spawn "Check the text for mistakes"
+```
 
 ```bash
-#!/usr/bin/env rnix run
-# review-pipeline.ash
+rnix run review.ash ./src/main.go
 
-export TARGET=$1
-result = spawn "Analyze ${TARGET}" --agent=analyst
-if $result.exitcode == 0
-  spawn "Generate improvement docs based on analysis" | spawn "Quality check"
-else
-  spawn "Log analysis failure for ${TARGET}"
+chmod +x review.ash
+./review.ash ./src/main.go
+```
+
+The arguments are in `RNIX_ARG_0`, `RNIX_ARG_1`, … and all together in `RNIX_ARGS`. `RNIX_SCRIPT_FILE` and `RNIX_SCRIPT_DIR` tell where the script is.
+
+Ctrl+C pauses a script. Rnix then prints the command to continue it, `rnix resume <uuid>`.
+
+### Splitting Scripts
+
+```bash
+# lib/helpers.ash
+fn analyze(target)
+  report = spawn "Analyze ${target}" --agent=analyst
+  return $report
 end
 ```
 
 ```bash
-$ rnix run review-pipeline.ash ./src/main.go
-# Or with shebang:
-$ chmod +x review-pipeline.ash
-$ ./review-pipeline.ash ./src/main.go
-```
-
----
-
-## Module System
-
-Import scripts for code reuse:
-
-```bash
-# lib/helpers.ash
-fn analyze(target) {
-  return spawn "Analyze ${target}" --agent=analyst
-}
-
 # main.ash
 source "lib/helpers.ash"
-result = analyze("./src/main.go")
+report = analyze("./src/main.go")
+spawn "Write a summary of ${report}"
 ```
+
+Relative paths start at the directory of the file that contains the `source` line. Variables are shared between the files.
 
 ---
 
 ## Related Documentation
 
-- [Compose Orchestration](/guide/compose) — YAML-based DAG workflows
-- [Intent System](/guide/intent-system) — Declarative intent decomposition
+- [Compose Orchestration](/guide/compose) — Workflows in YAML
+- [Intent System](/guide/intent-system) — Let an LLM plan the sub-tasks
 - [Agents & Skills](/guide/agents-and-skills) — Agent configuration
 - [Reference Manual](/reference/) — Complete CLI command reference

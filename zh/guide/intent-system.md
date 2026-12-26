@@ -1,128 +1,131 @@
 # 意图系统
 
-意图系统（Intent System）提供声明式的、基于 LLM 的高层意图分解，将复杂目标自动拆解为可执行的子任务 DAG，并支持协调执行、重试和漂移检测。
+你只需说明**要什么**。LLM 把目标拆成有依赖关系的子任务，Rnix 负责执行、重试失败的任务并跟踪进度。
 
 ---
 
-## 概述
+## 快速开始
 
-传统的智能体编排需要手动定义每个步骤。意图系统采用不同的方法：你声明**想要什么**，Rnix 使用 LLM 将其分解为子任务 DAG，然后自动执行和监控。
-
-```
-高层意图
-   │
-   ▼
-分解器 (LLM)
-   │
-   ▼
-意图树 (DAG)
-   │
-   ▼
-协调器 (执行 + 监控)
-   │
-   ▼
-结果
+```bash
+rnix apply "Switch the auth module to JWT"
 ```
 
-### 适用场景
+这会启动 `orchestrator` 智能体，分三步进行：
 
-| 方式 | 适用场景 |
-|------|---------|
-| `rnix -i "..."` | 简单的单智能体任务 |
-| `rnix compose up` | 预定义的多智能体工作流（静态 DAG） |
-| 意图系统 | 复杂目标的动态分解（LLM 生成 DAG） |
+1. **分解** — LLM 把目标拆成子任务。
+2. **确认** — 在终端里，Rnix 列出子任务并等你回答。
+3. **执行** — 依赖的子任务一完成，下一个就在自己的进程里运行。
 
----
-
-## 核心概念
-
-### 意图树（IntentTree）
-
-`IntentTree` 是 `IntentNode` 组成的 DAG，表示高层意图的分解结果：
-
-```
-IntentTree {
-  ID: "intent-abc123"
-  RootIntent: "重构认证模块"
-  Nodes: {
-    "analyze":    { intent: "分析当前认证代码", state: completed }
-    "design":     { intent: "设计新的认证架构", depends_on: [analyze], state: executing }
-    "implement":  { intent: "实现新的认证流程", depends_on: [design], state: pending }
-    "test":       { intent: "编写认证测试", depends_on: [implement], state: pending }
-  }
-}
+```mermaid
+graph LR
+    design --> implement
+    implement --> test
+    implement --> docs
 ```
 
-### 意图状态
-
-每个节点经历以下生命周期：
-
-```
-pending → decomposing → await_confirm → executing → completed
-                                            │
-                                            └──→ failed → retrying → executing
-```
-
-| 状态 | 说明 |
+| 参数 | 说明 |
 |------|------|
-| `pending` | 等待依赖完成 |
-| `decomposing` | LLM 正在生成子任务 |
-| `await_confirm` | 等待用户确认（如启用） |
-| `executing` | 智能体进程运行中 |
-| `completed` | 成功完成 |
-| `failed` | 执行失败 |
-| `retrying` | 正在重试 |
+| `-y`、`--yes` | 不询问，直接开始 |
+| `--json` | JSON 输出，同样不询问 |
+| `-u`、`--update <id>` | 给已有的意图追加需求 |
+| `--model`、`--provider` | orchestrator 使用的模型和 provider |
 
-### 漂移检测
+### 确认
 
-协调器持续比较**期望状态**（所有节点完成）与**当前状态**。当两者偏离时，记录漂移：
+问题由 Rnix 自己提出，智能体无法跳过。5 分钟内没有回答就算没有批准：什么都不执行，命令以失败结束。
 
-| 漂移类型 | 说明 |
-|---------|------|
-| `node_failed` | 节点失败 |
-| `node_timeout` | 节点超时 |
-| `new_requirement` | 识别到新的子任务 |
-| `node_modified` | 节点意图被修改 |
+不在终端里运行时（例如 CI），子任务直接执行。
 
 ---
 
-## 重试与失败处理
+## 状态
 
-### 重试策略
+| 意图的状态 | 含义 |
+|------------|------|
+| `decomposing` | LLM 正在规划子任务 |
+| `await_confirm` | 等待确认 |
+| `executing` | 子任务正在运行 |
+| `completed` | 所有子任务都成功 |
+| `failed` | 至少一个子任务最终失败，`rnix apply` 也会以失败结束 |
+| `interrupted` | 因暂停、被杀或 daemon 停止而中断，可以[继续](#中断后继续) |
 
-每个节点可指定 `max_retries`。节点失败时：
+子任务的状态有 `pending`、`executing`、`retrying`、`completed` 和 `failed`。
 
-1. 如果 `retry_count < max_retries`：重置为 `retrying`，递增计数器，重新执行
-2. 如果重试耗尽：标记为 `failed`，级联失败到所有下游依赖节点
+---
 
-### 失败级联
+## 查看进度
 
-当一个节点永久失败时，所有直接或间接依赖它的节点也被标记为失败：
-
+```bash
+rnix intent list                 # 所有意图，包括 daemon 重启之前的
+rnix intent status               # 进行中的意图
+rnix intent status intent-1      # 某个意图的详情
 ```
-A (failed) → B (failed: 上游依赖失败) → C (failed: 上游依赖失败)
-                                       → D (failed: 上游依赖失败)
+
+```bash
+$ rnix intent status intent-1
+
+Intent: intent-1
+Root: "Switch the auth module to JWT"
+State: executing
+Progress: 2/4 (50%)
+
+Nodes:
+  [▶ executing] docs         - Update the login documentation  PID: 14
+  [▶ executing] test         - Write tests for the JWT login  PID: 13
+  [✓ completed] design       - Design the JWT login  PID: 11
+  [✓ completed] implement    - Implement the JWT login  PID: 12
+...
+```
+
+`rnix intent list --json` 里的子任务结果最多显示 500 个字符，完整内容用 `rnix intent status <id> --json` 查看。
+
+---
+
+## 追加需求
+
+```bash
+rnix apply "Also support refresh tokens" --update intent-1
+```
+
+LLM 会把新需求合并到现有的子任务里。已完成且没有变化的子任务不会重跑。如果改到了正在运行的子任务，会先结束旧进程再启动新的。更新无法应用时，意图保持原样。
+
+---
+
+## 失败与上限
+
+- 子任务失败后会重试，默认总共最多尝试三次。
+- 达到时间、步数或 token 上限，或上下文已满的子任务直接失败，**不再**重试，因为重来也是同样的结果。
+- 子任务最终失败时，依赖它的子任务也算失败，无关的照常运行。
+
+```yaml
+# ~/.config/rnix/config.yaml
+intent:
+  timeout: 30m          # 每个子任务
+  max_steps: 90         # 每个子任务
+  max_tokens: 1500000   # 每个子任务，0 = 不限
+  max_attempts: 3       # 总尝试次数
+  history_max: 200      # 保留多少个已结束的意图，0 = 全部
 ```
 
 ---
 
-## 与 Compose 的关系
+## 中断后继续
 
-| 特性 | Compose | 意图系统 |
-|------|---------|---------|
-| DAG 定义 | 手动（YAML） | LLM 生成 |
-| 灵活性 | 静态工作流 | 动态分解 |
-| 控制度 | 用户完全控制 | LLM 决定子任务 |
-| 确认步骤 | 无 | 可选（`await_confirm`） |
-| 漂移检测 | 无 | 有 |
+意图保存在磁盘上。中断不算失败，也不占用尝试次数。
 
-两者共用内核 `Spawn` 创建进程，共享进程表。
+| 发生了什么 | 怎样继续 |
+|------------|----------|
+| 你暂停了 orchestrator | `rnix resume <uuid>`，没完成的子任务接着运行 |
+| daemon 正常停止 | `rnix apply` 会自己重新连接；否则用 `rnix intent resume <id>` |
+| orchestrator 被杀，或 daemon 崩溃 | `rnix intent resume <id>`，没完成的子任务重新开始 |
+
+已完成的子任务不会重跑。继续运行的子任务，时限重新计算。
 
 ---
 
 ## 相关文档
 
-- [组合多智能体工作流](/tutorials/composing-multi-agent-workflow) — 静态多智能体工作流
-- [核心概念](/guide/concepts) — 进程模型和 VFS
-- [架构设计](/guide/architecture) — 内核内部实现
-- [配置指南](/guide/configuration) — compose.yaml 参考
+- [Compose 编排](/zh/guide/compose) — 自己定义工作流
+- [AgentShell](/zh/guide/agentshell) — 用脚本编排
+- [自主智能体](/zh/guide/autonomous-agents) — 统一推理循环
+- [Token 经济](/zh/guide/token-economy) — 预算管理
