@@ -1,199 +1,204 @@
 # Monitoring & Supervisor
 
-Real-time process monitoring, categorized reasoning logs, token budget management, heartbeat monitor, supervisor trees, and init bootstrap.
+Rnix shows what your agents are doing, warns when one gets stuck, and can restart background agents when they stop.
 
 ---
 
 ## rnix top — Real-Time Monitor
 
 ```bash
-$ rnix top
+rnix top
 ```
 
-```
-rnix top — Real-time Monitor                        Refresh: 1s
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID  PPID  STATE     AGENT         TOKENS   ELAPSED  INTENT
-1    0     running   code-analyst  2,340    4.5s     Analyze code quality
-2    1     running   default       890      2.1s     Check dependencies
-3    0     zombie    —             1,567    8.3s     Security scan
-4    0     paused    doc-writer    450      1.2s     Generate docs (paused)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Processes: 4 | Running: 2 | Zombie: 1 | Paused: 1
-Tokens: 5,247 | Elapsed: 8.3s
-```
+The header shows the number of active processes, the tokens used, and how long the daemon has been running. Below it is one row per process:
 
-**Interactive operations:**
-- Navigate with arrow keys
-- `k` — kill selected process
-- `d` — view process details (switches to dashboard)
-- `s` — attach strace
-- `p` — pause/resume selected process
-- `q` — quit
+| Column | Description |
+|--------|-------------|
+| PID / PPID | Process and parent process |
+| STATE | Current state |
+| AGENT | Agent name |
+| TOKENS | Tokens used so far |
+| ELAPSED | Running time |
 
-Paused processes (`⏸`) appear with their elapsed timer frozen at the moment of pause. The heartbeat monitor skips paused processes — they intentionally stop sending heartbeats.
+| Key | Action |
+|-----|--------|
+| `↑`/`↓` or `k`/`j` | Select a process |
+| `Enter` | Open the [dashboard](/guide/dashboard) for the process |
+| `K` | Kill the process, without asking first |
+| `q` | Quit |
+
+The display refreshes twice per second. For a single snapshot, use `rnix ps`, or `rnix ps -a` to include finished processes.
 
 ---
 
 ## Heartbeat Monitor
 
-The heartbeat monitor tracks process liveness through heartbeat timestamps. It operates in **passive (warn-only) mode** — detecting stalls but never automatically intervening.
+A long LLM call and an agent that is stuck look the same from outside. The heartbeat monitor tells them apart: every 30 seconds it looks for running processes that have shown no activity for longer than their step timeout.
 
-### Design Philosophy
-
-Heartbeat monitoring is observational, not interventional. This is an intentional architectural decision: the daemon never takes destructive action based on heuristics.
-
-- **Warn-only**: Emits `ProcessStalled` events and log warnings, but does **not** auto-suspend, cancel steps, or terminate processes
-- **No auto-recovery**: Supervisor trees handle crash recovery; heartbeat is the detection layer only
-- **Paused process exemption**: Processes in SIGPAUSE state are explicitly skipped — they've intentionally stopped their reasoning loop
-- **Continuous observation**: Stall records persist until the process exits or heartbeat recovers — consecutive stall count grows without limit (5, 6, 7, ...) providing increasing severity signal
+The monitor only observes. It writes log entries and events, but never stops a process.
 
 ### Stall Escalation Levels
 
-The monitor checks each process every 30 seconds (configurable). When a heartbeat gap exceeds the process's `StepTimeout`:
+Each further check without activity raises the level:
 
-| Level | Consecutive Stalls | Action Label | Actual Behavior |
-|-------|-------------------|--------------|-----------------|
-| **Warning** | 1–2 | `warn` | Log warning, emit `ProcessStalled` event |
-| **Elevated** | 3 | `cancel_step` | Log "(would cancel step, passive mode, no action)" |
-| **Critical** | 4+ | `suspend` | Log "(would suspend, passive mode, no action)" |
+| Consecutive detections | `ACTION` | Meaning |
+|------------------------|----------|---------|
+| 1–2 | `warn` | The step takes unusually long |
+| 3 | `cancel_step` | The step should probably be cancelled |
+| 4 or more | `suspend` | The process should probably be suspended |
 
-All levels emit `ProcessStalled` events with the action label for Dashboard and observability consumption. No destructive action is taken at any level.
+The names in the `ACTION` column are suggestions; nothing is carried out. To act yourself, suspend the process with `rnix suspend <pid>` or end it with `rnix kill <pid>`. When the process shows activity again, the counter goes back to zero.
 
-### Stall Detection
+Paused and suspended processes are not checked.
 
-| Status | Condition | Dashboard Indicator |
-|--------|-----------|---------------------|
-| **Healthy** | Last heartbeat within step timeout | Green pulse |
-| **Stall Warning** | 1–2 consecutive stalls | Yellow pulse |
-| **Stall Critical** | 3+ consecutive stalls | Red pulse with intensity bar |
+### Status
 
-### Dashboard Stall Heatmap
+```
+$ rnix heartbeat status
+Heartbeat Monitor: running
+Check Interval: 30s
+Total Stalled Detected: 0
 
-The Dashboard detail pane renders a visual stall intensity indicator:
+No stalled processes.
+```
 
-- **Color mapping**: `< 3` consecutive stalls → warning (yellow), `≥ 4` → error (red)
-- **Intensity bar**: Filled proportionally to `min(consecutiveStalls, 4) / 4`
-- **Live status**: Queried via IPC `heartbeat_status` method, which returns running state, check interval, total detections, and per-process stall details
+Stalled processes are listed in a table with PID, UUID, number of detections, time since the last heartbeat, and suggested action.
+
+The dashboard shows stalls in the [Detail pane](/guide/dashboard#stall-display) and in the timeline. In `rnix strace` they appear as `HeartbeatMonitor` events with `ProcessStalled` or `ProcessRecovered`.
 
 ### Configuration
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `checkInterval` | `duration` | `30s` | How often to check all processes |
-| `StepTimeout` | `duration` | per-process | Heartbeat gap threshold for stall detection (`0` = disabled) |
+The step timeout is 5 minutes. Change it per agent in `agent.yaml`, for example for models that think for a long time:
+
+```yaml
+step_timeout: "10m"   # "0" turns off stall detection for this agent
+```
+
+The check interval is fixed.
 
 ### Script-Runner Heartbeats
 
-Script-runner processes maintain heartbeats for their full lifetime — not just during active execution. This prevents false stall detection during idle periods between script steps.
+A process running an [AgentShell](/guide/agentshell) script does not count as stalled while it waits for its child processes. It is reported only if it shows no activity and has no live child.
 
 ---
 
 ## Daemon Status
 
-```bash
+```
 $ rnix daemon status
-[daemon] status: running
-[daemon] pid: 12345
-[daemon] socket: /run/user/1000/rnix/rnix.sock
-[daemon] version: rnix v0.15.0 (commit: abc1234, built: 2026-12-16)
-[daemon] uptime: 3h 22m
-[daemon] processes: 5 running, 2 suspended, 12 history
+status:  running
+version: ...
+commit:  ...
+built:   ...
+socket:  /run/user/1000/rnix/rnix.sock
+procs:   2 active / 5 total
+providers:
+  ...
 ```
 
-The daemon reports:
-- **Version**: Three-source fallback (build info → VERSION file → git describe)
-- **Build metadata**: Commit hash and build timestamp
-- **Process counts**: Running, suspended, and historical (dead/zombie) process counts
+The last section lists the providers with their health. If the daemon is not running, only `status: stopped` and the socket are shown. `rnix daemon start` and `rnix daemon stop` start and stop it; commands that run agents start it automatically.
 
 ---
 
 ## rnix log — Reasoning Logs
 
-View an agent's reasoning process with categorized output:
+Follow what a running agent thinks and does:
 
-```bash
-$ rnix log <pid>
-[think] Analyzing the main.go file structure...
-[tool]  Open(/dev/fs/./src/main.go) → read 2,048 bytes
-[think] Found 3 potential issues in error handling...
-[tool]  Open(/dev/shell) → ran "golangci-lint run ./..."
-[output] ## Code Quality Report
-         1. Missing error wrapping on line 45...
+```
+$ rnix log 1
+[rnix log] attached to PID 1
+[  1.234] [think]  I need to look at the entry point first
+[  1.301] [tool]   /dev/fs/main.go → package main ...
+[  5.870] [output] The program has three parts ...
+[rnix log] detached from PID 1 (process exited)
 ```
 
-**Categories:**
-- `[think]` — LLM reasoning (internal thoughts)
-- `[tool]` — Tool calls (VFS operations)
-- `[output]` — Final output to user
+| Option | Description |
+|--------|-------------|
+| `--filter think` | Only one category: `think`, `tool`, or `output` |
+| `--json` | One JSON object per line |
 
-**Filtering:**
-
-```bash
-rnix log <pid> --filter think    # Only reasoning
-rnix log <pid> --filter tool     # Only tool calls
-rnix log <pid> --filter output   # Only output
-```
+`rnix log` works only for running processes. For finished ones, use [`rnix strace`](/guide/debugging) or the [dashboard](/guide/dashboard).
 
 ---
 
 ## Token Budget Management
 
-Set per-agent or per-workflow token limits:
+Limit what one agent may use in its `agent.yaml`:
 
-**CLI override:**
-```bash
-rnix -i "Analyze code" --max-tokens 10000
+```yaml
+max_tokens: 50000
+max_cost: 0.50      # US dollars
 ```
+
+A process that reaches its limit is suspended, not lost. See [Token Economy](/guide/token-economy) for budgets in workflows and how to continue.
 
 ---
 
 ## Supervisor Trees
 
-Supervisor trees provide automatic crash recovery for critical agent processes:
+A supervisor starts a group of background agents together with the daemon and restarts them when they end, as in Erlang/OTP.
 
 ### Restart Strategies
 
-| Strategy | Behavior |
-|----------|----------|
-| `one_for_one` | Restart only the failed process |
-| `one_for_all` | Restart all processes in the group when one fails |
-| `rest_for_one` | Restart the failed process and all processes started after it |
+| Strategy | When one child ends |
+|----------|---------------------|
+| `one_for_one` (default) | Restart only this child |
+| `one_for_all` | Stop all children and restart them |
+| `rest_for_one` | Restart this child and those listed after it |
 
 ### Configuration
 
-Define supervisor trees in `init.yaml`:
+Supervisors are defined in the global `~/.config/rnix/init.yaml`. The daemon reads the file when it starts; `rnix init` creates a template. An `init.yaml` in a project is not used.
 
 ```yaml
-services:
-  critical-worker:
-    intent: "Process incoming tasks"
-    restart: always
+supervisors:
+  - name: workers
+    strategy: one_for_one
     max_restarts: 5
-    restart_strategy: one_for_one
-
-  dependent-worker:
-    intent: "Post-process results"
-    restart: on-failure
-    depends_on:
-      - critical-worker
+    max_window: 60s
+    required: false
+    children:
+      - name: log-watcher
+        intent: "Watch the build log and report new errors"
+        agent: code-analyst
+        restart: permanent
+      - name: daily-report
+        intent: "Summarize today's changes"
+        provider: deepseek
+        model: deepseek-flash
+        restart: transient
 ```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `strategy` | `one_for_one` | See above |
+| `max_restarts` | `3` | Restarts allowed within `max_window` |
+| `max_window` | `60s` | Time window for counting restarts |
+| `required` | `false` | `true`: the daemon does not start if this supervisor fails to start |
+| `children[].restart` | `permanent` | See below |
+
+| `restart` | Restarted |
+|-----------|-----------|
+| `permanent` | Always |
+| `transient` | Only after a failure (non-zero exit code) |
+| `temporary` | Never |
+
+A child ends when its task is done, so a `permanent` child starts its task again each time. Use `transient` for tasks that should run only once.
 
 ### Supervisor Behavior
 
-- **`always`**: Restart on any exit (success or failure)
-- **`on-failure`**: Restart only on non-zero exit
-- **`no`**: Never restart (default)
-- **`max_restarts`**: Cap on restart attempts within the daemon session
-
-Supervisors integrate with the heartbeat monitor — restarted processes re-register their heartbeat automatically.
+- The first restart happens immediately. After that, the wait grows from 1 second to at most 30 seconds.
+- When there are more than `max_restarts` restarts within `max_window`, the supervisor gives up and ends all its children.
+- Pausing a child yourself does not cause a restart. The supervisor continues to watch it after you resume it.
+- In `rnix strace`, supervisors show the events `SupervisorStartChild`, `SupervisorChildExit`, `SupervisorRestart`, and `SupervisorShutdown`.
 
 ---
 
 ## Related Documentation
 
-- [Dashboard](/guide/dashboard) — Visual monitoring with heartbeat status and stall indicators
+- [Dashboard](/guide/dashboard) — Visual monitoring with stall display
 - [Process Resume](/guide/process-resume) — Pause/resume and process recovery
 - [Debugging](/guide/debugging) — strace and gdb for deep inspection
-- [Configuration](/guide/configuration) — init.yaml supervisor configuration
+- [Configuration](/guide/configuration) — All fields of init.yaml
 - [Security](/guide/security) — Immune system anomaly detection

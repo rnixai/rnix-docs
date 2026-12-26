@@ -1,226 +1,199 @@
 # MCP Integration
 
-Rnix integrates with Model Context Protocol (MCP) servers, exposing their tools as native VFS paths that agents can access through standard Open/Read/Write/Close operations. MCP server tools are registered as first-class `ToolDef`s, enabling the LLM to reason about them with full metadata.
+Rnix connects to Model Context Protocol (MCP) servers and offers their tools to agents like its own tools.
 
 ---
 
 ## Overview
 
-MCP (Model Context Protocol) is a standard for connecting AI models to external tools and data sources. In Rnix, MCP servers are mounted as VFS devices, making MCP tools accessible through the same file abstraction used for LLMs, filesystem, and shell.
+MCP is a standard for connecting AI models to external tools and data sources. Rnix mounts each MCP server as a VFS device, and every tool of the server becomes a tool of the agent:
 
 ```
 Agent Process
-    │
-    │  Open("/mnt/mcp/1-github/tools/search_repos")
+    │  calls mcp__github__search_repositories
     ▼
-VFS DeviceRegistry
+/mnt/mcp/1-github/tools/search_repositories
     │
-    │  prefix match → /mnt/mcp/1-github
     ▼
-MCP Transport (stdio)
-    │
-    │  tools/call: search_repos
+MCP Transport (stdio or HTTP)
+    │  tools/call
     ▼
-MCP Server Process (npx @anthropic/mcp-github)
+MCP Server
 ```
 
-### Native ToolDef Exposure (Route B)
+### Tool Names
 
-MCP server tools are exposed as native `ToolDef` entries — not just raw VFS paths. This means the LLM sees full tool metadata (name, description, parameter schema) for each MCP tool, identical to how built-in tools are presented. Tools are registered per-mount with process-scoped isolation.
+When a server is mounted, Rnix asks it for its tools and gives them to the LLM with their name, description and parameters. The name is `mcp__<server>__<tool>`, for example `mcp__playwright__browser_navigate`. Characters other than letters, digits, `_` and `-` become `_`, and names longer than 64 characters are shortened.
+
+> CLI providers (`claude-cli`, `codex-cli`, …) work with the tools of their own CLI. To give such an agent MCP servers, configure them in that CLI.
 
 ---
 
 ## Configuring MCP Servers
 
+### Defining Servers
+
+Servers are defined in `mcp.yaml`:
+
+- `~/.config/rnix/mcp.yaml` — for all projects. Read when the daemon starts; run `rnix daemon stop` after a change.
+- `<project>/.rnix/mcp.yaml` — for one project. Read for every spawn. A server with the same name replaces the global one.
+
+```yaml
+servers:
+  playwright:
+    command: npx
+    args: ["-y", "@playwright/mcp@latest"]
+
+  github:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
+
+  internal-docs:
+    transport_type: http
+    url: https://mcp.example.com/mcp
+    headers:
+      Authorization: "Bearer ${DOCS_TOKEN}"
+```
+
 ### In Agent Manifests
 
-The most common way to use MCP is through agent manifests. Declare MCP servers in `agent.yaml`:
+`mcp` in `agent.yaml` lists the names of the servers the agent needs:
 
 ```yaml
 # agents/my-agent/agent.yaml
 name: my-agent
-description: "Agent with GitHub and filesystem MCP tools"
-skills:
-  - code-analysis
+description: "Agent with a browser and GitHub"
 mcp:
-  servers:
-    github:
-      command: "npx"
-      args: ["-y", "@anthropic/mcp-github"]
-      env:
-        GITHUB_TOKEN: "${GITHUB_TOKEN}"
-      timeout: 30s
-      max_output_tokens: 4096
-
-    filesystem:
-      command: "npx"
-      args: ["-y", "@anthropic/mcp-filesystem", "/home/user/projects"]
+  - playwright
+  - github
 ```
 
-### MCPServerConfig Fields
+A name that is not defined in `mcp.yaml` makes the agent fail to load.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `command` | `string` | Executable to launch the MCP server |
-| `args` | `[]string` | Command-line arguments |
-| `env` | `map[string]string` | Environment variables (supports `${VAR}` expansion) |
-| `transport_type` | `string` | Transport type: `"stdio"` (default) |
-| `timeout` | `duration` | Per-server timeout (default: `30s`) |
-| `max_output_tokens` | `int` | Maximum tokens per tool output (prevents context overflow) |
+### mcp.yaml Fields
 
-### Per-Server Timeout & Output Configuration
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `transport_type` | `string` | `stdio` | `stdio` starts a program; `http` connects to a URL. `type` is accepted as another name for this field |
+| `command` | `string` | — | Program to start. Required for `stdio` |
+| `args` | `[]string` | — | Command-line arguments |
+| `env` | `map` | — | Environment variables of the program |
+| `url` | `string` | — | Address of the server. Required for `http` |
+| `headers` | `map` | — | HTTP headers sent with every request |
+| `instructions` | `string` | — | Text added to the system prompt of agents that use the server |
+| `mount_timeout` | `duration` | `5s` | Time limit for connecting |
+| `request_timeout` | `duration` | `60s` | Time limit for one tool call |
+| `max_output_bytes` | `int` | `4194304` | Size limit of one tool result |
 
-Each MCP server can have independent timeout and output limits:
+In addition, a tool result that enters the agent's context is cut at about 25,000 tokens.
+
+Servers started with `npx` or `uvx` may download packages first. If the first start exceeds 5 seconds, raise `mount_timeout`:
 
 ```yaml
-mcp:
-  servers:
-    github:
-      command: "npx"
-      args: ["-y", "@anthropic/mcp-github"]
-      timeout: 15s              # Fast API, shorter timeout
-      max_output_tokens: 2048
-
-    large-dataset:
-      command: "python"
-      args: ["./mcp-servers/data-server.py"]
-      timeout: 120s             # Slow queries, longer timeout
-      max_output_tokens: 16384  # Large results allowed
+servers:
+  dataset:
+    command: python
+    args: ["./mcp-servers/data-server.py"]
+    mount_timeout: 30s
+    request_timeout: 120s
 ```
 
-Output truncation applies at the ToolDef level — results exceeding `max_output_tokens` are truncated with a clear marker, preventing context window overflow.
+### API Keys and Other Variables
+
+`${NAME}` in `env` and `headers` is replaced with the value from the environment of the **daemon**. The project's `.env` files are not used here.
+
+A server inherits the environment of the daemon, but **without the API keys that Rnix uses itself**, that is, the variables named by `api_key_env` in your configuration. If a server needs such a key, pass it explicitly:
+
+```yaml
+servers:
+  image-tools:
+    command: npx
+    args: ["-y", "my-image-server"]
+    env:
+      OPENAI_API_KEY: "${OPENAI_API_KEY}"
+```
 
 ---
 
 ## Mount Lifecycle
 
-When an agent with MCP dependencies is spawned, Rnix manages the full mount lifecycle:
+### 1. Mounting on Spawn
 
-### 1. Concurrent Auto-Mount on Spawn
+When an agent is spawned, its servers are mounted one after the other, with the project directory as their working directory. If one of them cannot be mounted, those already mounted are removed and the spawn fails.
 
-All MCP servers declared in an agent manifest are mounted **concurrently** — each server connects in its own goroutine with per-entry locking, eliminating serial bottlenecks when an agent depends on multiple MCP servers.
+Child processes do not share the mounts of their parent. A child gets its own if its agent lists the servers.
 
-```
-Spawn(intent, agent)
-    │
-    ├── For each MCP server in agent.mcp.servers (concurrently):
-    │     │
-    │     ├── Reserve placeholder (MCPStatusConnecting) with per-entry lock
-    │     ├── Connect transport (outside cross-path lock, bounded by MountTimeout)
-    │     ├── On success: List tools → register ToolDefs → finalize → release lock
-    │     └── On failure: delete placeholder → close transport → release lock
-    │
-    ├── On all success: continue with agent execution
-    └── On any failure: rollback all mounts, free context, return error
-```
+### 2. Usage During Execution
 
-**Per-server mount timeout** defaults to 5 seconds (configurable via `MountTimeout` in MCPConfig). Each mount operates independently — a slow server does not block other mounts from completing.
+The agent calls the tools by name. Below that, a call is an ordinary sequence of VFS operations: open `/mnt/mcp/1-github/tools/search_repositories`, write the arguments, read the result, close.
 
-### 2. Ref-Counted Mount Management
+### 3. Failures and Reconnection
 
-MCP mounts use reference counting to track usage across process subtrees:
+- Before each call Rnix checks that a stdio server is still running. If it has exited, it is restarted up to 3 times, with waits of 1, 2 and 4 seconds.
+- If the server has not been used for 30 seconds, it is pinged first.
+- When all restarts fail, the mount stays in the state `backoff_exhausted` and further calls fail immediately with `DEVICE_DISCONNECTED`.
+- An HTTP server that has dropped the session gets a new one, once per call.
 
-- **Mount**: Increments ref count. Physical server starts on first reference.
-- **Unmount**: Decrements ref count. Physical server stops when count reaches zero.
-- **Mount Restoration**: On process resume, mounts are restored from persisted state with proper ref counts.
+Errors and restarts appear in `rnix strace` as `mcp.error` and `mcp.reconnect`.
 
-This prevents premature server shutdown when multiple processes share a mount (e.g., parent and child processes).
+### 4. Unmounting on Exit
 
-### 3. Usage During Execution
+When the process ends, its servers are unmounted. A stdio server runs in a process group of its own: the group receives `SIGTERM`, and `SIGKILL` if it has not exited after 5 seconds. An error while unmounting does not hold up the exit. `rnix daemon stop` unmounts all servers; on Linux they are also ended if the daemon crashes.
 
-The agent interacts with MCP tools through standard VFS operations:
+### 5. Mounting Again on Resume
 
-```
-Open("/mnt/mcp/1-github/tools/search_repos") → FD(5)
-Write(FD(5), {"query": "rnix language:go"})   → ok
-Read(FD(5))                                    → search results
-Close(FD(5))                                   → ok
-```
-
-### 4. Process Group Isolation & Graceful Shutdown
-
-MCP transport processes are launched in isolated process groups with platform-specific hardening:
-
-- **Signal isolation**: SIGINT/SIGTERM to the Rnix daemon does not propagate to MCP child processes
-- **Linux hardening**: `Setpgid` + `Pdeathsig=SIGKILL` ensures child cleanup even on daemon crash
-- **Two-phase graceful shutdown**: On unmount, Rnix first sends `SIGTERM` to the entire process group, then waits up to 5 seconds for clean exit. If the server does not terminate within the grace period, `SIGKILL` is sent as a forced fallback
-- **Orphan prevention**: OS process group mechanism provides a last resort for cleanup
-- **Idempotent Close**: A `closed` flag prevents panics on redundant `Close()` calls during concurrent teardown
-
-During daemon shutdown (`rnix daemon stop`), `UnmountAll()` is called to cleanly tear down all active MCP mounts before the kernel exits.
-
-### 5. Auto-Unmount on Exit
-
-When a process finishes (enters `finishProcess`):
-
-1. Each MCP mount is unmounted in order (ref-count decremented)
-2. Transport connections are closed when ref count reaches zero
-3. VFS device registrations are removed
-4. Unmount failures do not block process exit
-
-### 6. Mount Restoration on Resume
-
-When a process is resumed (see [Process Resume](/guide/process-resume)), MCP mounts are restored:
-
-- Suspended processes: mounts re-established from persisted state
-- Resume from Dead/Zombie: mounts re-created from agent manifest
-- Mount paths are re-registered with the resumed process's new PID
+When a process is resumed (see [Process Resume](/guide/process-resume)), its servers are mounted again with the configuration saved with the process and under the same paths. A server that cannot be mounted is left out, and the process continues without its tools.
 
 ---
 
 ## MCP Management Commands
 
-### `rnix mcp logs`
+### `rnix mcp list`
 
-Capture stderr output from MCP server processes for diagnostics:
+Lists the servers that are mounted right now, with the columns `NAME`, `TRANSPORT`, `STATUS`, `TOOLS`, `RESOURCES` and `LAST CHECK`. Without mounts it prints `No active MCP mounts.`
+
+### `rnix mcp test`
+
+Checks a server from the global `mcp.yaml` without spawning an agent. It connects, asks for tools, resources and prompts, and disconnects:
 
 ```bash
-$ rnix mcp logs <mount-name>
-[stderr] Starting GitHub MCP server v2.1.0...
-[stderr] Connected to github.com API
-[stderr] Tool "search_repos" registered
+rnix mcp test playwright
 ```
 
-Useful for debugging server startup failures, tool registration issues, and runtime errors.
+The daemon must be running. The command exits with `1` if a step fails. Resources and prompts are optional; a server without them is not an error.
+
+### `rnix mcp logs`
+
+Shows the most recent stderr output of a mounted server (up to 256 lines):
+
+```bash
+rnix mcp logs github
+```
+
+### `rnix mcp reload`
+
+Reads the global `mcp.yaml` again so that `rnix mcp test` can check new or changed servers. Servers that are already mounted are not affected. For agents to use the changes, restart the daemon.
 
 ### `rnix check mcp`
 
-Run subsystem diagnostics on MCP configuration:
-
-```bash
-$ rnix check mcp
-✓ MCP transport layer: OK
-✓ Agent MCP configs found: 3 agents with MCP servers
-  - my-agent: github, filesystem
-  - pr-reviewer: github
-  - data-analyzer: postgres
-✓ Server binaries found:
-  - npx: /usr/local/bin/npx
-  - python: /usr/bin/python3
-✗ Warning: agent 'data-analyzer' MCP server 'postgres' — command 'pg-mcp' not in PATH
-```
-
-Checks include: transport health, agent config validity, server binary availability, and environment variable resolution.
+Checks the prerequisites: Node.js, `npx`, whether `mcp.yaml` can be read, and a Chromium installation if a Playwright server is configured. It does not start any server and does not need the daemon. The command exits with `1` if there are errors.
 
 ### `rnix init --with-mcp-examples`
 
-Bootstrap a new project with example MCP configurations:
+Writes an example `mcp.yaml` with a Playwright server to `~/.config/rnix/`. An existing file is kept. The built-in agent `playwright-demo` uses this server:
 
 ```bash
-$ rnix init --with-mcp-examples
-[init] created ~/.config/rnix/
-[init] created .rnix/
-[init] added agents/playwright-demo/ with MCP Playwright config
-[init] added agents/github-assistant/ with MCP GitHub config
+rnix init --with-mcp-examples
+rnix check mcp
+rnix mcp test playwright
+rnix --agent playwright-demo --intent "open https://example.com and describe the page"
 ```
-
-Preflight checks verify that required server binaries (e.g., `npx`) are available before creating example configs.
 
 ---
 
 ## VFS Path Mapping
-
-MCP mounts expose a structured path hierarchy:
 
 | VFS Path | MCP Operation | Read | Write |
 |----------|---------------|------|-------|
@@ -230,57 +203,15 @@ MCP mounts expose a structured path hierarchy:
 | `/mnt/mcp/{mount}/resources` | `resources/list` | Returns resource list | — |
 | `/mnt/mcp/{mount}/resources/{uri}` | `resources/read` | Reads resource content | — |
 
-### Mount Path Format
-
-Mount paths follow the pattern `/mnt/mcp/{pid}-{serverName}`:
-
-- `{pid}` — the spawning process ID (ensures isolation between processes)
-- `{serverName}` — the server name from the MCP configuration
-
-Example: Process PID 3 with a `github` MCP server → `/mnt/mcp/3-github`
-
-### Empty MCP Mounts
-
-Agents can declare `mcp: {}` (empty mounts) as a marker that MCP support is configured but no servers are needed. The agent hint is preserved for diagnostics and `rnix check mcp` output.
-
----
-
-## Transport Architecture
-
-### MCPTransport Interface
-
-The transport abstraction is defined in the `vfs` package (dependency inversion — vfs defines the interface, `drivers/mcp` provides the implementation):
-
-```go
-type MCPTransport interface {
-    Connect(ctx context.Context) error
-    Call(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
-    Close() error
-    Ping(ctx context.Context) error
-}
-```
-
-### Stdio Transport
-
-The current implementation uses stdio transport with enhanced reliability:
-
-1. Launches the MCP server as a child process in an isolated process group
-2. Communicates via stdin/stdout using JSON-RPC
-3. Server stderr is captured for diagnostics (`rnix mcp logs`)
-4. Connection timeout: per-server configurable (default 30s)
-5. Automatic reconnection with backoff for transient failures
-6. Health checks via periodic `Ping` calls
+`{mount}` is `{pid}-{server}`. A `github` server used by process 3 is mounted at `/mnt/mcp/3-github`.
 
 ---
 
 ## Permissions
 
-MCP mount paths are treated as **additive permits** — they extend the process's `AllowedDevices` whitelist rather than serving as a base-device restriction. This means:
-
-- If an agent declares MCP servers, it automatically has permission to access them
-- No additional `allowed-tools` configuration is needed in skills
-- Other processes cannot access another process's MCP mounts (PID-scoped paths)
-- MCP permissions are additive: they expand capabilities, never restrict them
+- An agent may use every server listed in its `agent.yaml`; no `allowed-tools` entry is needed.
+- Listing a server does not restrict the other tools of the agent.
+- A process cannot use the mounts of another process.
 
 ---
 
@@ -288,32 +219,19 @@ MCP mount paths are treated as **additive permits** — they extend the process'
 
 | Scenario | Behavior |
 |----------|----------|
-| MCP server fails to start | Spawn fails, all mounts rolled back |
-| Connection timeout | Spawn fails, all mounts rolled back (timeout per-server configurable) |
-| Tool call fails during execution | VFS Read returns error (DRIVER code) |
-| MCP server crashes mid-execution | Auto-reconnect attempted; subsequent Read/Write returns error on failure |
-| Unmount fails on process exit | Warning logged, process exit continues |
-| MCP server stderr output | Captured, accessible via `rnix mcp logs` |
-
----
-
-## Example: Using MCP in strace
-
-When an agent uses MCP tools, `rnix strace` shows the VFS operations:
-
-```
-[  1.234s] Open(path="/mnt/mcp/1-github/tools/search_repos") → 5    2ms
-[  1.236s] Write(fd=5, size=45) → <nil>    350ms
-[  1.586s] Read(fd=5, length=1048576) → 2048    1ms
-[  1.587s] Close(fd=5) → <nil>    0µs
-```
+| Server name not defined in `mcp.yaml` | The agent fails to load |
+| Server does not start or connect in time | The spawn fails, all mounts are removed |
+| Server does not answer the request for its tools | The error is logged; the agent runs without the tools of this server |
+| Tool call fails | The agent receives the error as the result of the call |
+| Server exits during execution | Restarted up to 3 times, then calls fail with `DEVICE_DISCONNECTED` |
+| Server fails to mount on resume | The process continues without it |
 
 ---
 
 ## Related Documentation
 
-- [Configuration](/guide/configuration) — Agent manifest MCP fields and per-server config
-- [Process Resume](/guide/process-resume) — MCP mount restoration on resume
+- [Configuration](/guide/configuration) — All configuration files
+- [Process Resume](/guide/process-resume) — Resuming processes
 - [Architecture](/guide/architecture) — MCP mount mechanism internals
 - [Core Concepts](/guide/concepts) — VFS device model
 - [Reference Manual](/reference/) — VFS path specification

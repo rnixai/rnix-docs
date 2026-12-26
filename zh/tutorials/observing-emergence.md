@@ -1,6 +1,6 @@
 # 教程 4：观察智能涌现
 
-本教程带你亲手体验 Rnix 的智能涌现——从干细胞分化到声誉驱动的自然选择。完成后你将看到，涌现不是玄学：它是可观测的、可测量的反馈闭环。
+本教程带你观察 Rnix 的反馈闭环如何工作：默认智能体怎样挑选 Skill、怎样记住选择，以及运行任务时会积累哪些记录。
 
 ---
 
@@ -14,29 +14,30 @@
 
 ## 你将学到
 
-1. 干细胞智能体如何根据意图自动分化
-2. 如何用 `rnix lineage` 观察分化过程
-3. DiffMemory 如何加速重复意图
-4. 声誉如何累积并影响技能选择
-5. 免疫系统如何被动监控智能体行为
-6. 协作拓扑如何记录智能体交互
+1. 默认智能体如何为意图挑选 Skill
+2. 如何用 `rnix lineage` 观察这一过程
+3. DiffMemory 如何记住重复的意图
+4. 声誉和协同数据如何积累
+5. 免疫系统如何学习智能体的正常行为
+6. 拓扑如何记录智能体之间的协作
 
 ---
 
-## 步骤 0：清理涌现数据
+## 步骤 0：从空数据开始
 
-本教程使用教程 1 的 `rnix-tutorial/` 项目。如果尚未创建，请先完成 [教程 1 步骤零](/zh/tutorials/writing-first-skill#步骤零-搭建示例项目)。
+本教程使用教程 1 的 `rnix-tutorial/` 项目。如果尚未创建，请先从 [教程 1 步骤零](/zh/tutorials/writing-first-skill#步骤零-搭建示例项目) 做到其步骤二结束。
 
-> **重要提示：** 本教程观察涌现效应（声誉、DiffMemory、免疫画像）从零开始积累的过程。之前教程留下的数据会干扰结果。开始前请清理涌现相关数据：
+要观察的记录存放在所有项目共用的数据目录里，默认是 `~/.local/share/rnix/`。为了从零开始又不影响已有记录，本教程使用单独的目录。Daemon 在启动时读取该设置，所以先停止它：
 
 ```bash
 cd rnix-tutorial
 rnix daemon stop
-# 涌现数据存储在全局数据目录下（默认 ~/.local/share/rnix/）
-rm -rf "${RNIX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rnix}"/{reputation,diffmemory,immune}
+export RNIX_DATA_DIR="$PWD/.rnix/tutorial-data"
 ```
 
-如果你跳过了教程 1–3，还需要创建 `src/utils.go` 示例文件（`src/server.go` 在教程 1 中已创建）：
+整个教程都在这个终端中进行。下一条 `rnix` 命令会用空目录启动新的 daemon。停止 daemon 时正在运行的进程会暂停，[清理](#清理)之后继续。
+
+再创建一个示例文件：
 
 ```bash
 cat > src/utils.go << 'EOF'
@@ -63,11 +64,11 @@ func BuildQuery(table, where string) string {
 EOF
 ```
 
-这些文件包含故意的安全问题（命令注入、XSS、弱哈希、SQL 注入）——非常适合测试代码分析和安全扫描。
+这些文件包含故意的安全问题（命令注入、XSS、弱哈希、SQL 注入），让智能体有东西可找。
 
 ### 创建 Security Scan 技能
 
-本教程将演示多个 Skill 之间的协同效应。Rnix 自带一个内置的 `code-analysis` Skill。创建一个互补的 `security-scan` Skill，这样 StemMatcher 就能同时加载两者：
+Rnix 自带 `code-analysis` Skill。再添加一个 `security-scan` Skill，让某些任务能匹配到两个 Skill：
 
 ```bash
 mkdir -p .rnix/skills/security-scan
@@ -77,10 +78,15 @@ name: security-scan
 description: >
   Scan source code for security vulnerabilities including injection attacks,
   authentication flaws, cryptographic weaknesses, and unsafe data handling.
-allowed-tools: /dev/fs
+allowed-tools: Read Glob Grep
 metadata:
   author: tutorial
   version: "1.0"
+synergy:
+  - with: code-analysis
+    instruction: |
+      With both skills active, point out where a quality problem is also a
+      security problem, and list those findings first.
 ---
 
 # Security Scan
@@ -97,14 +103,14 @@ Scan source code for security vulnerabilities.
 
 ## Workflow
 
-1. Read the target file(s) via /dev/fs
+1. Read the target file(s) with Read
 2. Check each vulnerability category systematically
 3. Classify findings as Critical / High / Medium
 4. Report with file location, issue description, and fix suggestion
 EOF
 ```
 
-现在你有了两个分析类 Skill——`code-analysis`（内置）和 `security-scan`（刚创建）。步骤 4 将展示它们同时加载时如何产生协同效应。
+两个 Skill 都加载时，`synergy` 中的指令会加入系统提示词。
 
 ---
 
@@ -112,7 +118,7 @@ EOF
 
 ### 发生了什么
 
-当你 spawn 一个进程而不指定 `--agent` 时，Rnix 默认使用**干细胞智能体**（stem agent）——一个不绑定任何 Skill 的通用智能体。StemMatcher 分析你的意图关键词，自动加载最匹配的 Skill。
+不带 `--agent` 启动进程时，Rnix 使用智能体 `stem`，它自身没有 Skill。它把意图中的词与每个已安装 Skill 的名称和描述比较，加载最匹配的。
 
 ### 试试看
 
@@ -120,23 +126,24 @@ EOF
 rnix -i "Analyze the code quality of src/server.go"
 ```
 
-观察 spawn 输出——`[stem]` 前缀行显示了自动匹配过程：
+`[stem]` 开头的行显示匹配结果：
 
 ```
-[kernel] spawning PID 1 (uuid: a1b2c3d4e5f6..., <provider>/<model>)...
-[stem]   intent match: code-analysis (0.29)
+[kernel] spawning PID 1 (uuid: …5b2c9e, deepseek/deepseek-flash)...
+[stem]   intent match: code-analysis (0.50)
 [stem]   selected: [code-analysis]
-[agent/1] step 1: /dev/fs → package main  import ( ...
-[agent/1] step 2: /dev/fs → {"matches":[ ...
+[agent/1] step 1: /dev/fs → package main  import (     "fmt"     "net/http"     "os/exec...
 ...
-[kernel] PID 1 exited(0) | <provider>/<model> | tokens: 2,340 | elapsed: 4.2s
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 2140 | elapsed: 4.2s
 ```
 
-StemMatcher 使用**关键词重叠率**对意图和可用 Skill 做匹配。分数范围是 0.0–1.0，反映了意图关键词与 Skill 名称/描述关键词的交集比例。分数取决于你项目中安装的 Skill 及其描述文本。
+分数是意图的词在该 Skill 中出现的比例，从 0 到 1，至少要达到 0.34。如果你还装了其他 Skill，分数可能不同。
 
-> **注意：** 如果你的项目没有安装任何 Skill，`[stem]` 行不会出现——StemMatcher 找不到匹配时静默跳过。请确保至少有一个 Skill（教程 1 中创建了 `code-analysis`）。
+> **注意：** 没有匹配的 Skill 时不显示 `[stem]` 行，智能体不带 Skill 工作。匹配比较的是词本身，而这里的 Skill 描述是英文，所以本教程使用英文意图。
 
 ### 查看分化谱系
+
+使用输出中的 PID。谱系在进程结束后只在内存中保留约一分钟，请马上运行：
 
 ```bash
 rnix lineage 1
@@ -145,23 +152,17 @@ rnix lineage 1
 ```
 Lineage for PID 1
 
-[1] 2026-06-02 10:30:00  initial differentiation
+[1] 2026-12-26 10:30:00  initial differentiation
     Skills: code-analysis
     Trigger: "Analyze the code quality of src/server.go"
     Source: keyword-match
 ```
 
-谱系是**观测性遥测**——记录发生了什么，但不影响未来的决策。把它当作审计追踪。
+谱系只记录发生了什么，不影响之后的决策。
 
 ---
 
-## 步骤 2：观察 DiffMemory 加速重复意图
-
-### 首次运行——完整匹配
-
-第一次运行某个意图时，StemMatcher 对所有可用 Skill 做完整的关键词扫描。匹配结果被记录到 DiffMemory。
-
-### 再次运行——记忆召回
+## 步骤 2：观察 DiffMemory 召回重复意图
 
 再运行同样的意图：
 
@@ -169,27 +170,23 @@ Lineage for PID 1
 rnix -i "Analyze the code quality of src/server.go"
 ```
 
-这次 DiffMemory 识别出意图签名（标准化：小写 + 单词排序），即时召回之前的技能映射——无需关键词扫描。你会看到 `[stem]` 输出变为 `memory recall`：
+这次 Skill 来自记忆，不再匹配：
 
 ```
 [stem]   memory recall: [code-analysis]
 ```
 
-### 验证 DiffMemory 正在工作
-
-DiffMemory 以 JSON Lines 文件持久化到磁盘。检查文件：
+只要用词相同（顺序和大小写不限）且在同一项目中，意图就会被认出。记忆保存在磁盘上：
 
 ```bash
-cat ~/.local/share/rnix/diffmemory/diffmemory.json 2>/dev/null | head -5
+cat "$RNIX_DATA_DIR/diffmemory/diffmemory.json"
 ```
-
-你应该看到类似这样的条目：
 
 ```json
-{"intent":"Analyze the code quality of src/server.go","skills":["code-analysis"],"timestamp":"2026-06-01T10:30:00Z","hit_count":2}
+{"intent":"Analyze the code quality of src/server.go","project":"rnix-tutorial-1a2b3c4d","skills":["code-analysis"],"timestamp":"2026-12-26T10:30:00Z","hit_count":0,"available_count":5}
 ```
 
-`hit_count` 字段在每次相同意图模式被召回时递增。
+`available_count` 是当时已安装的 Skill 数量。数量变化后该条目会被忽略，重新匹配意图。文件中的 `hit_count` 不会随每次召回增加，召回次数由 daemon 在内存中统计。
 
 ---
 
@@ -197,15 +194,12 @@ cat ~/.local/share/rnix/diffmemory/diffmemory.json 2>/dev/null | head -5
 
 ### 运行多个任务
 
-执行几个任务来积累声誉数据：
-
 ```bash
-rnix -i "Analyze code quality of src/server.go"
-rnix -i "Analyze code quality of src/utils.go"
-rnix -i "Check security vulnerabilities in src/server.go"
+rnix -i "Review code quality of src/utils.go"
+rnix -i "Analyze code quality of src/server.go and src/utils.go"
 ```
 
-每次成功执行都通过 `RecordResult` 反馈到声誉系统。
+智能体的进程结束时，结果会记入该智能体的记录。
 
 ### 查看声誉分数
 
@@ -215,10 +209,10 @@ rnix reputation
 
 ```
 AGENT                SCORE  SUCCESS  AVG TOKENS  AVG DURATION  RECORDS  TREND
-stem                  0.85  100.0%       2,150      4200ms        3  stable
+stem                  0.95  100.0%       2,150        4200ms        4  stable
 ```
 
-声誉分数由成功率（70% 权重）和 Token 效率（30% 权重）综合计算。运行次数更多、成功率更高的智能体积累更高的分数。
+到目前为止的四次运行都用默认智能体，所以只有一行。分数的 70% 是成功率，30% 是 token 用量的稳定程度（平均值与最贵的一次相比）。
 
 ### 查看特定智能体
 
@@ -228,40 +222,32 @@ rnix reputation stem
 
 ```
 Agent: stem
-Score: 0.85
+Score: 0.95
 Success Rate: 100.0%
 Avg Token Usage: 2,150
 Avg Duration: 4200ms
-Total Records: 3
+Total Records: 4
 Trend: stable
 ```
+
+当 Compose 节点列出多个[候选智能体](/zh/guide/token-economy#选择智能体)时，声誉决定由哪个运行；它也帮助 Supervisor 寻找替代者。它不影响默认智能体挑选哪些 Skill。
 
 ---
 
 ## 步骤 4：观察协同效应
 
-### 什么是协同
-
-当某些 Skill 被同时加载时，它们可以产生超越各自功能的涌现能力。协同矩阵追踪哪些组合历史上表现更好。
-
-Rnix 内置了两个分析类 Skill：`code-analysis`（通用代码质量）和 `security-scan`（安全漏洞扫描）。当两者同时匹配同一个 intent 时，它们会被一起加载，组合使用记录会被写入协同矩阵。
-
 ### 触发多技能任务
 
-运行一个受益于多个 Skill 的任务——示例文件有大量安全问题可供发现：
-
 ```bash
-rnix -i "Perform a security-aware code review of src/server.go"
+rnix -i "Review the source code in src/server.go for security vulnerabilities"
 ```
 
-观察 stem 输出——你应该看到两个 Skill 同时被匹配：
+这个意图同时匹配两个 Skill：
 
 ```
-[stem]   intent match: code-analysis (0.30), security-scan (0.10)
+[stem]   intent match: code-analysis (0.62), security-scan (0.50)
 [stem]   selected: [code-analysis, security-scan]
 ```
-
-StemMatcher 发现了关键词重叠："code" 和 "review" 匹配 `code-analysis`，"security" 匹配 `security-scan`。两者都被加载，进程完成后它们的协同关系会被记录。
 
 ### 查看协同矩阵
 
@@ -271,56 +257,26 @@ rnix synergy list
 
 ```
 SKILLS                    SUCCESS  AVG TOKENS  EXECUTIONS   VS SOLO  TOKEN GAIN  STATUS
-code-analysis,security-sc  100.0%       3,200           1        -           -  -
+code-analysis             100.0%       2,150           4         -           -  -
+code-analysis,security-scan 100.0%       3,200           1     +0.0%      -48.8%  -
 ```
 
-随着更多任务成功使用这个组合，协同分数会增加——VS SOLO 和 TOKEN GAIN 列会显示组合与单独使用相比的表现差异。当组合成功率显著高于单独使用时，STATUS 列会显示 `recommended`，未来的干细胞匹配会优先选择经过验证的组合。
+每一组加载过的 Skill 占一行。`VS SOLO` 和 `TOKEN GAIN` 把组合与其中的 Skill 单独使用时比较；这里它比单独使用 `code-analysis` 花了更多 token。组合的成功率高出 10 个百分点以上时，`STATUS` 显示 `recommended`。
+
+这些数据对默认智能体有一个作用：匹配到多个 Skill 时，**单独使用**时成功率高的排名靠前。组合的数字只供你查看。
 
 ---
 
 ## 步骤 5：检查免疫系统
 
-### 默认行为：观测模式
-
-免疫系统**默认启用，以 warn-only 模式运行**。它静默监控每个进程，不干预运行。
-
-### 查看免疫状态
+免疫系统**默认启用，只发出警告**。它统计每个进程的调用，学习每个智能体在每个项目中的正常行为。
 
 ```bash
 rnix immune status
 ```
 
 ```
-Immune Daemon: running (uptime: 5m30s)
-Mode: warn-only
-Security: OK
-Profiles: 0
-Active Monitors: 0
-Threat Memory: 0 signatures
-
-No behavior profiles established.
-```
-
-运行几个进程后，免疫系统开始构建行为基线。当某个 agent 模板积累至少 5 个样本后，异常检测才会激活。
-
-### 理解学习期
-
-用同一个 agent 模板运行更多任务来构建行为画像：
-
-```bash
-for i in 1 2 3 4 5; do
-  rnix -i "Analyze code quality of src/server.go"
-done
-```
-
-然后再次检查状态：
-
-```bash
-rnix immune status
-```
-
-```
-Immune Daemon: running (uptime: 10m15s)
+Immune Daemon: running (uptime: 5m12s)
 Mode: warn-only
 Security: OK
 Profiles: 1
@@ -328,10 +284,14 @@ Active Monitors: 0
 Threat Memory: 0 signatures
 
 AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED
-stem                       5        320.5 tok/s           4.2s  2026-06-02
+rnix-tutorial-1a2b3~       5          520.4 tok/s          4.5s  2026-12-26
 ```
 
-免疫系统现在拥有了 `stem` 的正常行为画像——它知道典型的 token 消耗速率和执行时长范围。任何显著偏离（超过 3σ）的未来执行都会触发 warn-only 模式下的告警。
+建立画像需要 5 次成功的运行，步骤 4 的任务正好达到。如果显示 `No behavior profiles established.`，说明有一次运行失败了；再运行一个任务后重新查看。
+
+画像名称由项目和智能体组成，在表格中会被截断。`rnix immune status --json` 显示完整名称，以 `/stem` 结尾。
+
+从现在起，该智能体的进程如果某一类调用远多于以往就会告警：次数超过平均值加 3 倍标准差、超过 5 次，并且超过以往最高次数的 1.5 倍。告警在进程运行期间显示在此输出中。
 
 ---
 
@@ -339,13 +299,11 @@ stem                       5        320.5 tok/s           4.2s  2026-06-02
 
 ### 运行多智能体任务
 
-使用管道语法创建智能体协作。第一阶段使用教程 1 中创建的 `summarizer` 智能体，第二阶段使用默认的 stem 智能体：
+用管道连接两个智能体。第一阶段使用教程 1 中的 `summarizer`，第二阶段使用默认智能体：
 
 ```bash
-rnix -i 'spawn "Analyze src/server.go" --agent=summarizer | spawn "Summarize the analysis"'
+rnix -i 'spawn "Summarize src/server.go" --agent=summarizer | spawn "List three improvements for this code"'
 ```
-
-这在协作拓扑中创建了一条两个不同智能体之间的协作边。
 
 ### 查看拓扑
 
@@ -358,60 +316,63 @@ Collaboration Topology (2 agents, 1 edges)
 
 NODES:
 AGENT                REPUTATION  CONNECTIONS
-stem                       0.00            1
-summarizer                 0.00            1
+stem                       0.92            1
+summarizer                 1.00            1
 
 EDGES:
 FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
-summarizer           stem                     1    0      1
+stem                 summarizer               1    0      1
 ```
 
-随着更多协作事件积累，拓扑会揭示哪些智能体组合使用最频繁——有价值的运维洞察。当同一对智能体的交互次数超过阈值（默认 5 次），该路径会在 REINFORCED 列标记。
+管道的相邻阶段、子进程和智能体之间的消息都算协作。一条边的两个名称按字母顺序排列，所以 `FROM` 和 `TO` 不表示先后。互动达到 5 次后，`REINFORCED` 列会标上 `*`。
+
+拓扑保存在内存中，daemon 重启后从空开始。
 
 ---
 
 ## 汇总
 
-你现在已经观察了 [智能涌现](/zh/guide/emergence) 中描述的全部五种涌现效应：
+以下是[智能涌现](/zh/guide/emergence)中描述的效应：
 
 | 效应 | 你观察到的 | CLI 命令 |
 |------|-----------|----------|
-| **自然选择** | 声誉分数区分智能体表现 | `rnix reputation` |
-| **记忆加速** | DiffMemory 在第二次运行时召回技能映射 | `cat ~/.local/share/rnix/diffmemory/diffmemory.json` |
-| **神经可塑性** | 相似度矩阵支持能力迁移 | `rnix immune similarity <agent>` |
-| **被动免疫学习** | 5+ 样本后构建行为画像 | `rnix immune status` |
-| **协作发现** | 拓扑记录 spawn 边 | `rnix topology` |
+| **自然选择** | 每个 Skill 的成功率不断积累，并影响匹配结果的顺序 | `rnix synergy list` |
+| **记忆加速** | 第二次运行召回了 Skill | `[stem]` 行、`diffmemory.json` |
+| **被动免疫学习** | 5 次运行后建立行为画像 | `rnix immune status` |
+| **协作发现** | 两个智能体之间的一条边 | `rnix topology` |
+| **神经可塑性** | 本教程未演示：需要 [Supervisor](/zh/guide/monitoring) 下的智能体反复失败 | `rnix immune similarity <agent>` |
 
 ### 实践中的反馈闭环
 
 ```
-你运行了任务 → 声誉积累 → 协同被记录
-                                    ↓
-下次干细胞匹配使用声誉 + 协同来重新排序技能
-                                    ↓
-更好的技能选择 → 更好的结果 → 更高的声誉
-                                    ↓
-                            闭环持续运转...
+你运行任务 → 按 Skill 记录成功与否和 token 数
+                          ↓
+下一次匹配用这些记录给 Skill 排序
+                          ↓
+该次运行的结果又被记录……
 ```
 
-你运行的每个任务都让系统在将技能匹配到意图方面变得更好一点。这就是智能涌现——不是一个巧妙的算法，而是许多简单的反馈闭环随时间复合。
+只有多个 Skill 竞争同类任务、且成功率不同时，效果才看得出来。
 
 ---
 
 ## 清理
 
-实验完成后，停止 daemon 并可选地删除示例项目：
+停止 daemon，并换回平时的数据目录。下一条 `rnix` 命令会用它启动 daemon：
 
 ```bash
 rnix daemon stop
-cd .. && rm -rf rnix-tutorial
+unset RNIX_DATA_DIR
+rm -rf .rnix/tutorial-data
 ```
+
+不再需要示例项目时，删除 `rnix-tutorial` 目录即可。
 
 ---
 
 ## 下一步
 
-- [智能涌现](/zh/guide/emergence) — 涌现堆栈的完整概念解释
+- [智能涌现](/zh/guide/emergence) — 这些机制如何配合
 - [自主智能体](/zh/guide/autonomous-agents) — 干细胞分化与统一推理
 - [Token 经济与声誉](/zh/guide/token-economy) — 预算池、SLA 与协同详情
-- [安全与自愈](/zh/guide/security) — 免疫系统配置与神经可塑性
+- [安全与自愈](/zh/guide/security) — 免疫系统配置与能力迁移

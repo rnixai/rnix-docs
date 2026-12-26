@@ -13,105 +13,113 @@ VFS (Virtual File System) is Rnix's unified resource abstraction layer, followin
 
 **Registered Device Paths:**
 
-| VFS Path | Driver Module | Match Type | Description |
+| VFS Path | Driver Module | Tools | Description |
 |---------|---------|---------|------|
-| `/dev/llm/claude` | `drivers/llm` | Exact match | Claude Code CLI invocation |
-| `/dev/llm/cursor` | `drivers/llm` | Exact match | Cursor CLI invocation |
-| `/dev/fs` | `drivers/fs` | Prefix match | Host filesystem (subpath used as file path) |
-| `/dev/shell` | `drivers/shell` | Exact match | Shell command execution |
-| `/proc` | `vfs/proc.go` | Prefix match | Dynamic process information |
-| `/dev/memory/commit` | `drivers/memory` | Exact match | Persistent knowledge commit (add/replace/remove) |
-| `/dev/memory/recall` | `drivers/memory` | Exact match | Cross-process knowledge search (read-only) |
-| `/dev/memory/profile` | `drivers/memory` | Exact match | User profile management |
-| `/dev/tasks` | `drivers/tasks` | Prefix match | Dynamic task management (create/update/list) |
-| `/dev/tty` | `drivers/tty` | Exact match | Interactive user Q&A |
-| `/dev/skills/manage` | `drivers/skills` | Exact match | Runtime skill management (create/patch/delete) |
-| `/dev/web` | `drivers/web` | Prefix match | Web access (fetch + search) |
-| `/dev/lsp` | `drivers/lsp` | Prefix match | LSP-based code intelligence |
-| `/dev/cron` | `drivers/cron` | Prefix match | Scheduled recurring jobs |
+| `/dev/llm/<provider>` | `drivers/llm` | — | LLM calls; one device per provider in `providers.yaml` |
+| `/dev/fs` | `drivers/fs` | `Read`, `Write`, `Edit`, `Glob`, `Grep` | Host filesystem (subpath used as file path) |
+| `/dev/shell` | `drivers/shell` | `Bash` | Shell command execution |
+| `/dev/web` | `drivers/web` | `WebFetch`, `WebSearch` | Web access (fetch + search) |
+| `/dev/lsp` | `drivers/lsp` | `LSP` | LSP-based code intelligence |
+| `/dev/tasks` | `drivers/tasks` | `TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet` | Task list |
+| `/dev/memory/commit` | `drivers/memory` | `MemoryCommit` | Persistent knowledge |
+| `/dev/memory/recall` | `drivers/memory` | `MemoryRecall` | Search past sessions and knowledge |
+| `/dev/memory/profile` | `drivers/memory` | `MemoryProfile` | User profile |
+| `/dev/skills/manage` | `drivers/skills` | `SkillManage` | Create, change or delete skills; off by default |
+| `/dev/intent` | `drivers/intent` | `IntentDecompose`, `IntentStatus`, `IntentConfirm`, `IntentExecute` | Intent decomposition and execution |
+| `/dev/tty` | `drivers/tty` | `AskUserQuestion` | Questions to the user |
+| `/dev/cron` | `drivers/cron` | `CronCreate`, `CronList`, `CronDelete` | Scheduled jobs |
+| `/mnt/mcp/{pid}-{server}` | `drivers/mcp` | Tools of the MCP server | MCP servers mounted for a process |
+| `/proc` | `vfs/proc.go` | — | Dynamic process information |
 
-Device registration is completed during daemon startup via dependency injection (`cmd/rnix/main.go`).
+Devices are registered when the daemon starts; MCP servers are mounted when a process that uses them starts. The LLM uses a device through its tools: the kernel opens the device, writes the tool parameters as JSON, reads the result and closes it.
 
-### 2.2 /dev/llm/claude — LLM Driver Device
+Before each tool call the kernel checks the process's limits: denied devices first, then the tool whitelist, then the device whitelist. An MCP mount can only be used by the process it belongs to.
 
-**Path:** `/dev/llm/claude`
-**Driver:** `drivers/llm.ClaudeCliDriver`
-**Match:** Exact match
+### 2.2 /dev/llm/{provider} — LLM Driver Devices
 
-**Write Request Format (JSON):**
+The device name is the provider's `name` in `providers.yaml`, for example `/dev/llm/claude`. The `driver` field decides how it is called: `claude-cli`, `cursor-cli`, `codex-cli`, `qwen-cli`, `openai`, `openai-responses`, `anthropic` or `gemini`. See [LLM Providers](/guide/llm-providers).
+
+**Write Request Format (JSON, main fields):**
 
 ```json
 {
   "intent": "Analyze code",
   "system_prompt": "...",
   "model": "deepseek-flash",
+  "reasoning_effort": "high",
   "max_turns": 1,
   "timeout_ms": 30000,
-  "messages": [{"role": "user", "content": "..."}]
+  "messages": [{"role": "user", "content": "..."}],
+  "tools": []
 }
 ```
 
-**Read Response Format (JSON):**
+**Read Response Format (JSON, main fields):**
 
 ```json
 {
   "content": "LLM response content",
-  "tokens_used": 1234
+  "tool_calls": [],
+  "stop_reason": "end_turn",
+  "tokens_used": 1234,
+  "input_tokens": 1000,
+  "output_tokens": 234
 }
 ```
 
-**Underlying Implementation:** Each Write call = one `exec.CommandContext` execution of the `claude -p` CLI. Supports context cancellation (Kill signal interruption).
+**Underlying Implementation:** Each Write is one LLM call: an HTTP request for API drivers, or one run of the external program for CLI drivers. Both can be cancelled through the context (for example by `rnix kill`).
 
-### 2.3 /dev/llm/cursor — Cursor CLI Driver Device
+### 2.3 Cursor CLI Driver
 
-**Path:** `/dev/llm/cursor`
-**Driver:** `drivers/llm.CursorCliDriver`
-**Match:** Exact match
+Differences of the `cursor-cli` driver from `claude-cli`:
 
-**Write Request Format (JSON):** Same as `/dev/llm/claude`.
+- Runs Cursor's `agent --print` command and sends the prompt through standard input
+- There is no system prompt parameter; the system prompt is placed in front of the prompt between `[System Instructions]` markers
+- `max_turns` and `reasoning_effort` are ignored
 
-**Differences:**
-- Underlying call uses `agent --print` CLI (Cursor CLI)
-- No `--system-prompt` parameter; system prompt is concatenated into the prompt with a `[System Instructions]` marker
-- No `--max-turns` parameter (silently ignored)
-- stream-json event format includes four types: `system` (init), `assistant`, `tool_call`, `result`
-- Requires `CURSOR_API_KEY` environment variable
+**Provider Selection:** Use the `--provider` CLI flag or the `models.provider` field of agent.yaml.
 
-**Provider Selection:** Specified via `--provider` CLI flag or agent.yaml `models.provider` field. See section 4.2 for details.
+### 2.4 /dev/fs — Host Filesystem Device
 
-### 2.3 /dev/fs — Host Filesystem Device
+**Path Resolution:** `/dev/fs/path/to/file` -> subpath = `/path/to/file`. Relative paths in tool parameters are resolved against the process's working directory.
 
-**Path:** `/dev/fs`
-**Driver:** `drivers/fs.HostFSDriver`
-**Match:** Prefix match
+**Read-only open:** Reading the file descriptor returns the file content.
 
-**Path Resolution:** `/dev/fs/path/to/file` -> subpath = `/path/to/file` -> maps to host filesystem path
+**Read-write open:** Write one JSON request, then read the result:
 
-**Operations:**
+```json
+{"op": "read", "offset": 1, "limit": 200}
+{"op": "edit", "old_string": "foo", "new_string": "bar", "replace_all": false}
+{"op": "glob", "pattern": "**/*.go"}
+{"op": "grep", "pattern": "TODO", "output_mode": "content"}
+{"content": "new file content"}
+```
 
-- **Write** — Write operation parameters (file path, read requests, etc.)
-- **Read** — Read file content
-- **Close** — Release resources
+| Tool | Parameters |
+|------|------|
+| `Read` | `path`, `offset`, `limit` |
+| `Write` | `path`, `content` |
+| `Edit` | `path`, `old_string`, `new_string`, `replace_all` |
+| `Glob` | `pattern`, `path`, `head_limit` (default 100) |
+| `Grep` | `pattern`, `path`, `output_mode` (`content` / `files_with_matches` / `count`), `case_insensitive`, `glob`, `context`, `head_limit` |
 
-### 2.4 /dev/shell — Shell Execution Device
+Writes are limited to the working directory, and some credential and configuration paths are refused with `PERMISSION`. See [Security](/guide/security#file-access).
 
-**Path:** `/dev/shell`
-**Driver:** `drivers/shell.ShellDriver`
-**Match:** Exact match
+### 2.5 /dev/shell — Shell Execution Device
 
-**Operations:**
+**Write Request Format (`Bash` parameters):**
 
-- **Write** — Write shell commands
-- **Read** — Read command execution results
-- **Close** — Release resources
+```json
+{"command": "go test ./...", "timeout": 300}
+```
 
-**Underlying Implementation:** Executes shell commands via `exec.CommandContext`, inheriting the current user's permissions.
+- `command` runs with `sh -c` in the process's working directory, with the current user's permissions.
+- `timeout` is in seconds, at most 600. The default is 120 seconds and can be changed with `shell.command_timeout_seconds` in the global `config.yaml`.
+- A non-zero exit is reported as `exit_code: N` in the output; it is not a device error.
+- Output longer than 30,000 characters is returned with its middle cut out.
+- Some destructive commands are refused, and the environment does not contain Rnix's own API keys. See [Security](/guide/security).
 
-### 2.5 /proc/{pid}/ — Dynamic Process Information
-
-**Path:** `/proc`
-**Driver:** `vfs.ProcFS`
-**Match:** Prefix match
+### 2.6 /proc/{pid}/ — Dynamic Process Information
 
 **Read-only filesystem** — Write operations return a `PERMISSION` error.
 
@@ -121,7 +129,7 @@ Device registration is completed during daemon startup via dependency injection 
 |--------|------|------|
 | `/proc/{pid}/status` | JSON | Process status snapshot |
 | `/proc/{pid}/intent` | Plain text | Original intent string |
-| `/proc/{pid}/context` | Plain text | Context summary |
+| `/proc/{pid}/context` | Plain text | Context summary: message counts by role, system prompt length, start of the last message |
 
 **`/proc/{pid}/status` JSON Format:**
 
@@ -138,17 +146,13 @@ Device registration is completed during daemon startup via dependency injection 
 }
 ```
 
-**Path Parsing Rules:** The subpath format is `/{pid}/{file}`, where `{file}` must be one of `status`, `intent`, or `context`.
+`reasoning_effort`, `context_budget` and `denied_devices` are added when they are set.
 
 **Snapshot Semantics:** Content is generated as a snapshot at Open time; subsequent Read operations read the snapshot data.
 
-### 2.6 /dev/memory/commit — Persistent Memory Device
+### 2.7 /dev/memory/commit — Persistent Memory Device
 
-**Path:** `/dev/memory/commit`
-**Driver:** `drivers/memory.MemoryCommitDriver`
-**Match:** Exact match
-
-Provides persistent knowledge management for agents. Supports dual-scope storage: `memory` (project scope) and `global_memory` (global scope). All writes pass through security scanning.
+Stores knowledge in one of two scopes: `memory` (project, default) and `global_memory` (global). New content is scanned before it is stored. See [Memory System](/guide/memory-system).
 
 **Write Request Format (JSON):**
 
@@ -162,15 +166,13 @@ Provides persistent knowledge management for agents. Supports dual-scope storage
 }
 ```
 
-**Actions:** `add` — append a knowledge entry; `replace` — swap old→new; `remove` — delete matching entry; `snapshot` — read all entries; `capacity` — check remaining capacity.
+**Actions:** `add` — append a knowledge entry; `replace` — swap old→new; `remove` — delete the matching entry; `snapshot` — read all entries; `capacity` — check remaining capacity.
 
-### 2.7 /dev/memory/recall — Knowledge Search Device
+**Read Response:** JSON with `ok`, and depending on the action `message`, `error`, `snapshot`, `used` and `limit`.
 
-**Path:** `/dev/memory/recall`
-**Driver:** `drivers/memory.MemoryRecallDriver`
-**Match:** Exact match
+### 2.8 /dev/memory/recall — Knowledge Search Device
 
-Read-only device for searching historical process conversations and extracted knowledge. Supports optional LLM summarization of results.
+Read-only search over past sessions and stored knowledge.
 
 **Write Request Format (JSON):**
 
@@ -182,15 +184,11 @@ Read-only device for searching historical process conversations and extracted kn
 }
 ```
 
-**Read Response:** Returns matching knowledge entries ranked by relevance. If `summarize: true`, an auxiliary LLM condenses results for concise context injection.
+**Read Response:** Entries that contain all the query words, newest first. With `summarize: true`, an LLM also condenses the results into a short summary.
 
-### 2.8 /dev/memory/profile — User Profile Device
+### 2.9 /dev/memory/profile — User Profile Device
 
-**Path:** `/dev/memory/profile`
-**Driver:** `drivers/memory.MemoryProfileDriver`
-**Match:** Exact match
-
-Manages user profile information (role, preferences, expertise). Fixed to `user` target scope. Same action semantics as `/dev/memory/commit`.
+Manages the user profile (role, preferences, expertise). Same actions as `/dev/memory/commit`, without `target`. The device exists only while `memory.user_profile.enabled` is on (the default).
 
 **Write Request Format (JSON):**
 
@@ -203,23 +201,22 @@ Manages user profile information (role, preferences, expertise). Fixed to `user`
 }
 ```
 
-### 2.9 /dev/tasks — Task Management Device
+### 2.10 /dev/tasks — Task Management Device
 
-**Path:** `/dev/tasks`
-**Driver:** `drivers/tasks.TasksDriver`
-**Match:** Prefix match
+A task list shared by the processes of one project. Tasks are kept in memory and are lost when the daemon stops.
 
-Dynamic task management for agents. Tasks are stored in-memory per daemon session.
+| Tool | Parameters |
+|------|------|
+| `TaskCreate` | `subject`, `description`, `status`, `owner`, `addBlocks`, `addBlockedBy` |
+| `TaskUpdate` | `id` plus the fields to change |
+| `TaskList` | `status` (optional filter) |
+| `TaskGet` | `id` |
 
-**Operations:** `task_create` — create a new task with subject/description; `task_update` — update status (pending→in_progress→completed), add dependencies, change owner; `task_list` — list all tasks with status.
+Statuses: `pending`, `in_progress`, `completed`, `deleted`.
 
-### 2.10 /dev/tty — Interactive User Q&A Device
+### 2.11 /dev/tty — Interactive User Q&A Device
 
-**Path:** `/dev/tty`
-**Driver:** `drivers/tty.TtyDriver`
-**Match:** Exact match
-
-Allows agents to ask the user questions during execution. Questions are forwarded to the user via IPC and block until a response is received (5-minute timeout).
+Lets an agent ask the user 1–4 questions during execution. The call blocks until the user answers, and fails with `TIMEOUT` after 5 minutes.
 
 **Write Request Format (JSON):**
 
@@ -235,13 +232,9 @@ Allows agents to ask the user questions during execution. Questions are forwarde
 }
 ```
 
-### 2.11 /dev/skills/manage — Dynamic Skill Management Device
+### 2.12 /dev/skills/manage — Dynamic Skill Management Device
 
-**Path:** `/dev/skills/manage`
-**Driver:** `drivers/skills.SkillManageDriver`
-**Match:** Exact match
-
-Runtime skill lifecycle management. Agents can create, modify, or delete skills programmatically.
+Lets agents create, change or delete skills in the project's `.rnix/skills/` directory. The device exists only when `memory.skills.dynamic_manage: true` is set in the global `config.yaml`.
 
 **Write Request Format (JSON):**
 
@@ -250,42 +243,61 @@ Runtime skill lifecycle management. Agents can create, modify, or delete skills 
   "action": "create|patch|delete",
   "name": "skill-name",
   "description": "What the skill does",
-  "allowed_tools": "/dev/fs /dev/shell",
+  "allowed_tools": "Read Bash",
   "body": "# Skill instructions in markdown"
 }
 ```
 
-### 2.12 /dev/web — Web Access Device
+`allowed_tools` cannot contain tools that the calling process itself may not use.
 
-**Path:** `/dev/web`
-**Driver:** `drivers/web.WebDriver`
-**Match:** Prefix match
+### 2.13 /dev/web — Web Access Device
 
-Provides web access capabilities: URL fetching with HTML-to-markdown conversion and web search. Includes a 15-minute page cache.
+| Tool | Parameters | Description |
+|------|------|------|
+| `WebFetch` | `url`, `prompt` | Fetches a page and converts HTML to Markdown. With `prompt`, an LLM extracts what the prompt asks for |
+| `WebSearch` | `query`, `allowed_domains`, `blocked_domains`, `max_results` (1–20, default 5) | Searches the web. See [Web Search](/guide/web-search) |
 
-**Operations:** `web_fetch` — fetch and process a URL; `web_search` — search the web with domain filtering.
+Fetched pages are cached for 15 minutes. `http` addresses are upgraded to `https`. A redirect to another domain is reported instead of followed. Local and private network addresses are refused by default; see [Security](/guide/security#network-access).
 
-### 2.13 /dev/lsp — LSP Code Intelligence Device
+### 2.14 /dev/lsp — LSP Code Intelligence Device
 
-**Path:** `/dev/lsp`
-**Driver:** `drivers/lsp.LspDriver`
-**Match:** Prefix match
+Language Server Protocol integration for code intelligence. Default server: `gopls`; set the `RNIX_LSP_COMMAND` environment variable of the daemon to use another one.
 
-Language Server Protocol integration for code intelligence. Default server: `gopls`.
+**Parameters:** `operation`, `filePath`, `line`, `character`, `query`, `item`.
 
 **Operations:** `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`.
 
-### 2.14 /dev/cron — Scheduled Jobs Device
+### 2.15 /dev/cron — Scheduled Jobs Device
 
-**Path:** `/dev/cron`
-**Driver:** `drivers/cron.CronDriver`
-**Match:** Prefix match
+Manages recurring jobs. When a job triggers, it spawns a new agent process.
 
-Manages scheduled recurring jobs. When a job triggers, it spawns a new agent process with the configured intent. Jobs are persisted to disk and survive daemon restarts.
+**`CronCreate` parameters:**
 
-### 2.15 Agent and Skill Definitions
+| Parameter | Default | Description |
+|------|------|------|
+| `schedule` | — | 5-field cron expression, `@every <duration>`, or `@hourly` / `@daily` / `@weekly` / `@monthly` |
+| `prompt` | — | Intent of the spawned process |
+| `agent` | `stem` | Agent to use |
+| `durable` | `false` | Keep the job across daemon restarts |
 
-These two paths are the filesystem storage locations for Agents and Skills, read directly by `AgentLoader` and `SkillLoader` (not through the VFS device mechanism).
+Jobs that are not durable are lost when the daemon stops and expire after 7 days. At most 50 jobs can exist. A trigger is skipped while the previous run of the same job has not ended. `CronList` lists the jobs; `CronDelete` removes one by `id`.
+
+### 2.16 /dev/intent — Intent Device
+
+Breaks a goal into a tree of sub-tasks and executes it. See [Intent System](/guide/intent-system).
+
+| Tool | Parameters |
+|------|------|
+| `IntentDecompose` | `intent`, `model`, `provider`, `auto_start` |
+| `IntentStatus` | `intent_id` |
+| `IntentConfirm` | `intent_id` |
+| `IntentExecute` | `intent_id` |
+
+Child processes started with the `Agent` tool cannot use this device.
+
+### 2.17 Agent and Skill Definitions
+
+Agents and Skills are read directly from the filesystem by `AgentLoader` and `SkillLoader`, not through a VFS device. See [Agent & Skill Manifests](/reference/agents-skills).
 
 **Agent Directory Structure:**
 
@@ -302,7 +314,7 @@ skills/{skill-name}/
 └── SKILL.md          # Skill definition (YAML frontmatter + Markdown body)
 ```
 
-### 2.16 VFSFile Interface and OpenFlag Enum
+### 2.18 VFSFile Interface and OpenFlag Enum
 
 All device drivers must implement the `VFSFile` interface:
 
@@ -318,8 +330,20 @@ type VFSFile interface {
 **VFSFileFactory Signature:**
 
 ```go
-type VFSFileFactory func(subpath string, flags OpenFlag) (VFSFile, error)
+type VFSFileFactory func(subpath string, flags OpenFlag, workDir string) (VFSFile, error)
 ```
+
+`workDir` is the working directory of the process that opens the device.
+
+**Tool definitions:** A driver offers tools to the LLM by implementing `ToolDescriptor`:
+
+```go
+type ToolDescriptor interface {
+    ToolDefs() []ToolDef
+}
+```
+
+A `ToolDef` holds the tool's name, description and parameters, and states whether it is read-only, safe to run concurrently or destructive, how long its result may be, and whether it is loaded only on demand (through `ToolSearch`).
 
 **OpenFlag Enum:**
 
@@ -329,7 +353,7 @@ type VFSFileFactory func(subpath string, flags OpenFlag) (VFSFile, error)
 | `O_WRONLY` | `1` | Write-only |
 | `O_RDWR` | `2` | Read-write |
 
-### 2.17 FD Allocation Rules
+### 2.19 FD Allocation Rules
 
 - **Starting value:** 3 (0/1/2 reserved for stdin/stdout/stderr)
 - **Allocation method:** Per-process independent `fdTable` with an internal `nextFD` counter that increments monotonically
@@ -337,4 +361,3 @@ type VFSFileFactory func(subpath string, flags OpenFlag) (VFSFile, error)
 - **Release:** `Close` atomically removes the FD from `fdTable`; on process exit, `CloseAll` closes all open FDs
 
 ---
-

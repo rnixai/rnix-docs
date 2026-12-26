@@ -1,6 +1,6 @@
 # Tutorial 4: Observing Intelligence Emergence
 
-This tutorial walks you through a hands-on session where you observe Rnix's emergent intelligence in action — from stem cell differentiation to reputation-driven natural selection. By the end, you will see that emergence is not magic: it is observable, measurable feedback loops.
+In this tutorial you watch the feedback loops of Rnix at work: how the default agent picks skills, how it remembers its choice, and which records build up as you run tasks.
 
 ---
 
@@ -14,28 +14,30 @@ This tutorial walks you through a hands-on session where you observe Rnix's emer
 
 ## What You Will Learn
 
-1. How stem cell agents automatically differentiate based on intent
-2. How to observe differentiation with `rnix lineage`
-3. How DiffMemory accelerates repeated intents
-4. How reputation accumulates and influences skill selection
-5. How the immune system passively monitors agent behavior
-6. How collaboration topology records agent interactions
+1. How the default agent picks skills for an intent
+2. How to observe this with `rnix lineage`
+3. How DiffMemory remembers repeated intents
+4. How reputation and synergy data accumulate
+5. How the immune system learns the normal behavior of agents
+6. How the topology records cooperation between agents
 
 ---
 
-## Step 0: Clean Emergence Data
+## Step 0: Start with Empty Data
 
-This tutorial uses the same `rnix-tutorial/` project from Tutorial 1. If you haven't created it yet, follow [Tutorial 1 Step 0](/tutorials/writing-first-skill#step-0-set-up-the-example-project) first.
+This tutorial uses the `rnix-tutorial/` project from Tutorial 1. If you haven't created it yet, follow [Tutorial 1](/tutorials/writing-first-skill#step-0-set-up-the-example-project) up to the end of its Step 2 first.
 
-> **Important:** This tutorial observes emergence effects (reputation, DiffMemory, immune profiles) building up from scratch. Data left from earlier tutorials will skew the results. Clean the emergence-related data before starting:
+The records you are going to watch are kept in one data directory for all projects, `~/.local/share/rnix/` by default. To start from zero without touching your existing records, use a separate directory for this tutorial. The daemon reads the setting when it starts, so stop it first:
 
 ```bash
 cd rnix-tutorial
 rnix daemon stop
-rm -rf .rnix/data/ .rnix/reputation/ .rnix/diffmemory/ .rnix/immune/
+export RNIX_DATA_DIR="$PWD/.rnix/tutorial-data"
 ```
 
-If you skipped Tutorials 1–3, also create the `src/utils.go` sample file (in addition to `src/server.go` from Tutorial 1):
+Stay in this terminal for the whole tutorial. The next `rnix` command starts a new daemon with the empty directory. Processes that were running when you stopped the daemon are paused; they go on after the [cleanup](#cleanup).
+
+Create a second sample file:
 
 ```bash
 cat > src/utils.go << 'EOF'
@@ -62,11 +64,11 @@ func BuildQuery(table, where string) string {
 EOF
 ```
 
-These files contain deliberate security issues (command injection, XSS, weak hashing, SQL injection) — perfect for testing code analysis and security scanning.
+These files contain deliberate security issues (command injection, XSS, weak hashing, SQL injection), so there is something to find.
 
 ### Create a Security Scan Skill
 
-This tutorial demonstrates synergy between multiple Skills. Rnix ships with a built-in `code-analysis` Skill. Create a complementary `security-scan` Skill so the StemMatcher can load both together:
+Rnix ships with a `code-analysis` skill. Add a `security-scan` skill, so that some tasks match two skills:
 
 ```bash
 mkdir -p .rnix/skills/security-scan
@@ -76,10 +78,15 @@ name: security-scan
 description: >
   Scan source code for security vulnerabilities including injection attacks,
   authentication flaws, cryptographic weaknesses, and unsafe data handling.
-allowed-tools: /dev/fs
+allowed-tools: Read Glob Grep
 metadata:
   author: tutorial
   version: "1.0"
+synergy:
+  - with: code-analysis
+    instruction: |
+      With both skills active, point out where a quality problem is also a
+      security problem, and list those findings first.
 ---
 
 # Security Scan
@@ -96,14 +103,14 @@ Scan source code for security vulnerabilities.
 
 ## Workflow
 
-1. Read the target file(s) via /dev/fs
+1. Read the target file(s) with Read
 2. Check each vulnerability category systematically
 3. Classify findings as Critical / High / Medium
 4. Report with file location, issue description, and fix suggestion
 EOF
 ```
 
-You now have two analysis Skills — `code-analysis` (built-in) and `security-scan` (just created). Step 4 will show how they produce synergy when loaded together.
+The `synergy` instruction is added to the system prompt whenever both skills are loaded.
 
 ---
 
@@ -111,7 +118,7 @@ You now have two analysis Skills — `code-analysis` (built-in) and `security-sc
 
 ### What Happens
 
-When you spawn a process without specifying an agent, Rnix uses a **stem cell agent** — a generic agent with no bound Skills. The StemMatcher analyzes your intent and automatically loads the best-matching Skills.
+When you start a process without `--agent`, Rnix uses the agent `stem`, which has no skills of its own. It compares the words of your intent with the name and description of every installed skill and loads the ones that match best.
 
 ### Try It
 
@@ -119,43 +126,43 @@ When you spawn a process without specifying an agent, Rnix uses a **stem cell ag
 rnix -i "Analyze the code quality of src/server.go"
 ```
 
-Watch the spawn output — it shows which Skills were auto-matched:
+The `[stem]` lines show the match:
 
 ```
-[kernel] spawning PID 1 (deepseek/deepseek-flash)...
-[stem]   intent match: code-analysis (0.92), security-scan (0.45)
+[kernel] spawning PID 1 (uuid: …5b2c9e, deepseek/deepseek-flash)...
+[stem]   intent match: code-analysis (0.50)
 [stem]   selected: [code-analysis]
-[agent]  step 1/10
+[agent/1] step 1: /dev/fs → package main  import (     "fmt"     "net/http"     "os/exec...
 ...
-[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 2,340 | elapsed: 4.2s
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 2140 | elapsed: 4.2s
 ```
 
-The stem agent analyzed the intent "Analyze the code quality..." and matched it to the `code-analysis` Skill with 92% relevance.
+The score is the share of the intent's words that the skill contains, from 0 to 1. A skill needs at least 0.34. Your scores can differ if you have other skills installed.
+
+> **Note:** If no skill matches, there are no `[stem]` lines and the agent works without skills. Matching compares words, so an intent in another language than the skill descriptions finds nothing.
 
 ### View the Differentiation Lineage
+
+Use the PID from the output. The lineage is kept in memory for about a minute after the process has ended, so run this right away:
 
 ```bash
 rnix lineage 1
 ```
 
 ```
-PID 1: (stem)
-  Differentiation path:
-    1. [auto] code-analysis  (intent match, initial)
-  Events: 1 total (1 initial, 0 progressive)
+Lineage for PID 1
+
+[1] 2026-12-26 10:30:00  initial differentiation
+    Skills: code-analysis
+    Trigger: "Analyze the code quality of src/server.go"
+    Source: keyword-match
 ```
 
-The lineage is **observability telemetry** — it records what happened but does not influence future decisions. Think of it as an audit trail.
+The lineage only records what happened. It does not influence later decisions.
 
 ---
 
-## Step 2: Watch DiffMemory Accelerate Repeated Intents
-
-### First Run — Full Matching
-
-The first time you run an intent, StemMatcher does a full keyword scan across all available Skills. This result is recorded in DiffMemory.
-
-### Second Run — Memory Recall
+## Step 2: Watch DiffMemory Recall a Repeated Intent
 
 Run the same intent again:
 
@@ -163,23 +170,23 @@ Run the same intent again:
 rnix -i "Analyze the code quality of src/server.go"
 ```
 
-This time, DiffMemory recognizes the intent signature (normalized: lowercase + sorted words) and recalls the previous skill mapping instantly — no keyword scan needed.
+This time the skills come from memory, without matching:
 
-### Verify DiffMemory is Working
+```
+[stem]   memory recall: [code-analysis]
+```
 
-DiffMemory persists to disk as JSON Lines files. Check the file:
+An intent is recognized when it has the same words, in any order and case, and is used in the same project. The memory is stored on disk:
 
 ```bash
-cat .rnix/diffmemory/*.json 2>/dev/null | head -5
+cat "$RNIX_DATA_DIR/diffmemory/diffmemory.json"
 ```
-
-You should see entries like:
 
 ```json
-{"intent":"Analyze the code quality of src/server.go","skills":["code-analysis"],"timestamp":"2026-06-01T10:30:00Z","hit_count":2}
+{"intent":"Analyze the code quality of src/server.go","project":"rnix-tutorial-1a2b3c4d","skills":["code-analysis"],"timestamp":"2026-12-26T10:30:00Z","hit_count":0,"available_count":5}
 ```
 
-The `hit_count` field increments each time the same intent pattern is recalled.
+`available_count` is the number of installed skills at that time. When it changes, the entry is ignored and the intent is matched again. `hit_count` in the file does not go up with each recall; the daemon counts recalls in memory.
 
 ---
 
@@ -187,15 +194,12 @@ The `hit_count` field increments each time the same intent pattern is recalled.
 
 ### Run Multiple Tasks
 
-Execute several tasks to build up reputation data:
-
 ```bash
-rnix -i "Analyze code quality of src/server.go"
-rnix -i "Analyze code quality of src/utils.go"
-rnix -i "Check security vulnerabilities in src/server.go"
+rnix -i "Review code quality of src/utils.go"
+rnix -i "Analyze code quality of src/server.go and src/utils.go"
 ```
 
-Each successful execution feeds into the reputation system via `RecordResult`.
+When a process of an agent ends, the result is added to the record of that agent.
 
 ### View Reputation Scores
 
@@ -204,54 +208,46 @@ rnix reputation
 ```
 
 ```
-Agent Reputation Summary:
-  AGENT           RUNS  SUCCESS  AVG TOKENS  SCORE
-  code-analyst      3    100.0%       2,150   95.2
-  default           1    100.0%       1,890   90.0
+AGENT                SCORE  SUCCESS  AVG TOKENS  AVG DURATION  RECORDS  TREND
+stem                  0.95  100.0%       2,150        4200ms        4  stable
 ```
 
-Agents with more runs and higher success rates build higher reputation scores.
+All four runs so far used the default agent, so there is one row. The score is 70% success rate and 30% steady token usage (the average compared with the most expensive run).
 
 ### View a Specific Agent
 
 ```bash
-rnix reputation code-analyst
+rnix reputation stem
 ```
 
 ```
-Agent: code-analyst
-  Executions:    3
-  Success rate:  100.0%
-  Avg tokens:    2,150
-  Reputation:    ★★★★★ (95.2)
+Agent: stem
+Score: 0.95
+Success Rate: 100.0%
+Avg Token Usage: 2,150
+Avg Duration: 4200ms
+Total Records: 4
+Trend: stable
 ```
+
+Reputation decides which agent runs when a Compose node lists several [candidates](/guide/token-economy#choosing-agents), and helps a supervisor to find a substitute. It does not change which skills the default agent picks.
 
 ---
 
 ## Step 4: Observe Synergy in Action
 
-### What is Synergy?
-
-When certain Skills are loaded together, they can produce emergent capabilities beyond what each Skill provides alone. The synergy matrix tracks which combinations historically perform better.
-
-Rnix ships with two built-in analysis Skills: `code-analysis` (general code quality) and `security-scan` (security vulnerabilities). When both match the same intent, they are loaded together and the combination is recorded.
-
 ### Trigger a Multi-Skill Task
 
-Run a task that benefits from multiple Skills — the sample files have plenty of security issues to find:
-
 ```bash
-rnix -i "Perform a security-aware code review of src/server.go"
+rnix -i "Review the source code in src/server.go for security vulnerabilities"
 ```
 
-Watch the stem output — you should see both Skills matched:
+This intent matches both skills:
 
 ```
-[stem]   intent match: code-analysis (0.30), security-scan (0.10)
+[stem]   intent match: code-analysis (0.62), security-scan (0.50)
 [stem]   selected: [code-analysis, security-scan]
 ```
-
-The StemMatcher found keyword overlap with both Skills: "code" and "review" match `code-analysis`, while "security" matches `security-scan`. Both are loaded, and their synergy is recorded when the process completes.
 
 ### View the Synergy Matrix
 
@@ -261,60 +257,41 @@ rnix synergy list
 
 ```
 SKILLS                    SUCCESS  AVG TOKENS  EXECUTIONS   VS SOLO  TOKEN GAIN  STATUS
-code-analysis,security-sc  100.0%       3,200           1        -           -  -
+code-analysis             100.0%       2,150           4         -           -  -
+code-analysis,security-scan 100.0%       3,200           1     +0.0%      -48.8%  -
 ```
 
-Over time, as more tasks use this combination successfully, the synergy score increases — the VS SOLO and TOKEN GAIN columns will show how the combination compares to using each Skill alone. When the combination's success rate is significantly higher, the STATUS column shows `recommended`, and future stem cell matching will prioritize this proven combination.
+Every set of skills that was loaded has a row. `VS SOLO` and `TOKEN GAIN` compare a combination with its skills on their own; here it used more tokens than `code-analysis` alone. `STATUS` shows `recommended` when the success rate of a combination is more than 10 percentage points higher.
+
+This data has one effect on the default agent: when several skills match, those with a higher success rate **on their own** move up. The numbers for combinations are for you to read.
 
 ---
 
 ## Step 5: Check the Immune System
 
-### Default Behavior: Warn-Only
-
-The immune system is **enabled by default in warn-only mode**. It silently monitors every process without interfering.
-
-### View Immune Status
+The immune system is **enabled by default and only warns**. It counts the calls of every process and learns what is normal for each agent in each project.
 
 ```bash
 rnix immune status
 ```
 
 ```
+Immune Daemon: running (uptime: 5m12s)
 Mode: warn-only
-  Monitoring: 0 processes
-  Profiles: 1 templates
-  Alerts: 0 active
-  Threat memory: 0 entries
+Security: OK
+Profiles: 1
+Active Monitors: 0
+Threat Memory: 0 signatures
+
+AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED
+rnix-tutorial-1a2b3~       5          520.4 tok/s          4.5s  2026-12-26
 ```
 
-After running a few processes, the immune system builds behavioral baselines. Once it has at least 5 samples for a template, anomaly detection activates.
+A profile needs 5 successful runs, which you have reached with the task in Step 4. If you see `No behavior profiles established.`, one of the runs failed; run another task and look again.
 
-### Understanding the Learning Period
+The profile name consists of project and agent and is cut off in the table. `rnix immune status --json` shows it in full, ending in `/stem`.
 
-Run several more tasks with the same agent template to build the behavioral profile:
-
-```bash
-for i in 1 2 3 4 5; do
-  rnix -i "Analyze code quality of src/server.go" --agent=code-analyst
-done
-```
-
-Then check the status again:
-
-```bash
-rnix immune status
-```
-
-```
-Mode: warn-only
-  Monitoring: 0 processes
-  Profiles: 1 templates (code-analyst: 5 samples)
-  Alerts: 0 active
-  Threat memory: 0 entries
-```
-
-The immune system now has a Normal Profile for `code-analyst` — it knows the typical range of syscall frequency, token consumption, and execution duration. Any future execution that deviates significantly will trigger a warn-only alert.
+From now on, a process of this agent raises an alert if it makes one kind of call far more often than before: more than the average plus 3 standard deviations, more than 5 times, and more than 1.5 times the highest count so far. Alerts appear in this output while the process is running.
 
 ---
 
@@ -322,13 +299,11 @@ The immune system now has a Normal Profile for `code-analyst` — it knows the t
 
 ### Run a Multi-Agent Task
 
-Use pipe syntax to create agent collaboration. The first stage uses the `summarizer` agent you created in Tutorial 1, while the second stage uses the default stem agent:
+Connect two agents with a pipe. The first stage uses the `summarizer` agent from Tutorial 1, the second one the default agent:
 
 ```bash
-rnix -i 'spawn "Analyze src/server.go" --agent=summarizer | spawn "Summarize the analysis"'
+rnix -i 'spawn "Summarize src/server.go" --agent=summarizer | spawn "List three improvements for this code"'
 ```
-
-This creates a collaboration edge between the two agents in the topology.
 
 ### View the Topology
 
@@ -341,60 +316,63 @@ Collaboration Topology (2 agents, 1 edges)
 
 NODES:
 AGENT                REPUTATION  CONNECTIONS
-stem                       0.00            1
-summarizer                 0.00            1
+stem                       0.92            1
+summarizer                 1.00            1
 
 EDGES:
 FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
-summarizer           stem                     1    0      1
+stem                 summarizer               1    0      1
 ```
 
-As more collaboration events accumulate, the topology reveals which agent combinations are used most frequently — valuable operational insight. When the same agent pair interacts enough times (default threshold: 5), the REINFORCED column marks the path.
+Neighboring stages of a pipeline, child processes, and messages between agents count as cooperation. The two names of an edge are in alphabetical order, so `FROM` and `TO` do not tell who came first. From 5 interactions on, the edge is marked with `*` under `REINFORCED`.
+
+The topology is kept in memory and starts empty when the daemon restarts.
 
 ---
 
 ## Putting It All Together
 
-You have now observed all five emergent effects described in [Intelligence Emergence](/guide/emergence):
+These are the effects described in [Intelligence Emergence](/guide/emergence):
 
 | Effect | What You Observed | CLI Command |
 |--------|-------------------|-------------|
-| **Natural Selection** | Reputation scores differentiate agent performance | `rnix reputation` |
-| **Memory Acceleration** | DiffMemory recalled skill mappings on second run | `cat .rnix/diffmemory/*.json` |
-| **Neuroplasticity** | Similarity matrix enables capability migration | `rnix immune similarity <agent>` |
-| **Passive Immune Learning** | Behavioral profiles built from 5+ samples | `rnix immune status` |
-| **Collaboration Discovery** | Topology recorded spawn edges | `rnix topology` |
+| **Natural Selection** | Success rates per skill accumulate and influence the order of matches | `rnix synergy list` |
+| **Memory Acceleration** | The second run recalled its skills | `[stem]` lines, `diffmemory.json` |
+| **Passive Immune Learning** | A behavior profile after 5 runs | `rnix immune status` |
+| **Collaboration Discovery** | An edge between two agents | `rnix topology` |
+| **Neuroplasticity** | Not shown here: it needs a [supervisor](/guide/monitoring) whose agent keeps failing | `rnix immune similarity <agent>` |
 
 ### The Feedback Loop in Practice
 
 ```
-You ran tasks → reputation accumulated → synergy recorded
-                                              ↓
-Next stem cell match uses reputation + synergy to re-rank skills
-                                              ↓
-Better skill selection → better results → higher reputation
-                                              ↓
-                                    The loop continues...
+You run tasks → success and tokens are recorded per skill
+                          ↓
+The next match ranks the skills using these records
+                          ↓
+The result of that run is recorded again ...
 ```
 
-Every task you run makes the system slightly better at matching skills to intents. This is intelligence emergence — not a single clever algorithm, but many simple feedback loops compounding over time.
+The effect shows only when several skills compete for the same tasks and differ in how often they succeed.
 
 ---
 
 ## Cleanup
 
-When you are done experimenting, stop the daemon and optionally remove the demo project:
+Stop the daemon and switch back to your usual data directory. The next `rnix` command starts the daemon with it:
 
 ```bash
 rnix daemon stop
-cd .. && rm -rf rnix-tutorial
+unset RNIX_DATA_DIR
+rm -rf .rnix/tutorial-data
 ```
+
+If you no longer need the demo project, delete the `rnix-tutorial` directory.
 
 ---
 
 ## Next Steps
 
-- [Intelligence Emergence](/guide/emergence) — the full conceptual explanation of the emergence stack
+- [Intelligence Emergence](/guide/emergence) — how these mechanisms fit together
 - [Autonomous Agents](/guide/autonomous-agents) — stem cell differentiation and unified reasoning
 - [Token Economy & Reputation](/guide/token-economy) — budget pools, SLA, and synergy details
-- [Security & Self-Healing](/guide/security) — immune system configuration and neuroplasticity
+- [Security & Self-Healing](/guide/security) — immune system configuration and capability migration

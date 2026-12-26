@@ -23,7 +23,7 @@ Rnix supports multiple LLM providers. The default provider is **DeepSeek** (via 
 
 - **DeepSeek API** (default) — set the `DEEPSEEK_API_KEY` environment variable. Model: `deepseek-flash`
 - **Claude Code CLI** — `npm install -g @anthropic-ai/claude-code`, use with `--provider claude`
-- **Cursor CLI** — requires `CURSOR_API_KEY` environment variable
+- **Cursor CLI** — install it and sign in, use with `--provider cursor`
 - **Other OpenAI-compatible APIs** (Ollama, Groq, etc.) — configure in `~/.config/rnix/providers.yaml` after `rnix init`
 
 ---
@@ -38,9 +38,9 @@ Verify:
 
 ```bash
 $ rnix version
-rnix v0.15.0
+rnix v0.20.0
 commit:  cd9c568
-built:   2026-03-29T07:23:57Z
+built:   2026-12-26T07:23:57Z
 ```
 
 ### Build from Source
@@ -59,8 +59,8 @@ Run `rnix init` to create the configuration environment:
 
 ```bash
 $ rnix init
-[init] created ~/.config/rnix/
-[init] created .rnix/
+initialized global config: /home/you/.config/rnix
+initialized project config: /home/you/my-project/.rnix
 ```
 
 This creates global configuration at `~/.config/rnix/` (providers, agents, skills) and project-level configuration at `.rnix/`. See [Configuration Guide](/guide/configuration) for details.
@@ -71,19 +71,19 @@ This creates global configuration at `~/.config/rnix/` (providers, agents, skill
 
 ```bash
 $ rnix -i "Analyze the code quality of ./cmd/rnix/main.go"
-[kernel] spawning PID 1 (deepseek/deepseek-flash)...
-[agent/1] reasoning step 1...
-[agent/1] reasoning step 2...
+[kernel] spawning PID 1 (uuid: …0a1b2c, deepseek/deepseek-flash)...
+[agent/1] step 1: /dev/fs → package main  import (...
+[agent/1] step 2: ## Code Quality Analysis
 ══ Result ══════════════════════════════════════════════════════════════════════
   ## Code Quality Analysis
   1. Error handling: consistent use of structured errors
   2. Import organization: clean and grouped
   ...
 ════════════════════════════════════════════════════════════════════════════════
-[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 1,234 | elapsed: 6.2s
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 1234 | elapsed: 6.2s
 ```
 
-The daemon starts automatically on first use and exits after 60s idle.
+The daemon starts automatically on first use and exits after 60s idle. Process IDs keep increasing between runs, so use the PID shown on your screen (or by `rnix ps`) in the commands below.
 
 ---
 
@@ -107,10 +107,13 @@ $ rnix -i "Analyze project structure"
 
 # Terminal B: attach strace
 $ rnix strace 1
-[strace] attached to PID 1 (state: running)
-[  0.013s] Open(path="/dev/llm/claude") → 3    1ms
-[  0.014s] Write(fd=3, size=1234) → <nil>    5.20s  ← LLM call
-[  5.214s] Read(fd=3, length=65536) → 892B    2ms
+[strace] attached to PID 1
+[  0.013s] Open(flags=2, path="/dev/llm/deepseek") → 3    1ms  ← LLM call
+[  5.214s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=1234) → <nil>    5.20s  ← slow op
+[  5.216s] Read(fd=3, length=1048576) → 892    2ms
+[  5.217s] Open(flags=0, path="/dev/fs/README.md") → 4    0µs
+[  5.218s] Read(fd=4, length=1048576) → 2048    1ms
+[  5.218s] Close(fd=4) → <nil>    0µs
 ...
 ```
 
@@ -122,16 +125,25 @@ Attach to a running agent for breakpoints, stepping, and inspection:
 
 ```bash
 $ rnix gdb 1
-[gdb] attached to PID 1 (state: running, step 3/10)
-(rnix-gdb) break syscall Write
-Breakpoint 1 set: syscall Write
-(rnix-gdb) continue
-[breakpoint 1] Write(fd=3, size=2048) at step 4
-(rnix-gdb) inspect context
-Messages: 6 entries | Tokens: 2,340 / 8,192
-(rnix-gdb) step reason
-[step] Reasoning step 5/10 complete
-(rnix-gdb) detach
+[gdb] attaching to PID 1...
+[gdb] attached to PID 1 (state=running, intent="Analyze project structure")
+[gdb] tokens used: 2340
+[gdb] type 'help' for commands, 'detach' to disconnect
+
+gdb> break syscall Write
+[gdb] breakpoint 1 set
+gdb>
+[gdb] breakpoint hit: syscall breakpoint hit: Write
+[gdb] breakpoint ID: 1
+gdb> step reasoning
+[gdb] stepping reasoning
+
+[gdb] step reasoning (step #3)
+gdb> continue
+[gdb] resumed
+gdb> detach
+
+[gdb] detached from PID 1
 ```
 
 ---
@@ -174,7 +186,7 @@ $ rnix compose up
 ### AgentShell (pipe syntax)
 
 ```bash
-$ rnix -i 'spawn "Analyze code" --agent=analyst | spawn "Generate docs"'
+$ rnix -i 'spawn "Analyze code" --agent=code-analyst | spawn "Generate docs"'
 ```
 
 ### Declarative Intent
@@ -209,11 +221,11 @@ Without `RNIX_SERVE_TOKEN`, Rnix creates a key for each run and prints it.
 
 ### Daemon won't start
 
-If `rnix ps` shows connection errors, the daemon may be stuck. Force restart:
+If commands show connection errors, the daemon may be stuck. Restart it:
 
 ```bash
 $ rnix daemon stop
-$ rnix ps  # daemon auto-restarts on next command
+$ rnix daemon start
 ```
 
 ### LLM command not found
@@ -226,15 +238,15 @@ npm install -g @anthropic-ai/claude-code
 
 ### Permission denied on /dev/shell
 
-Skills must declare shell access in `allowed-tools`. Check your SKILL.md frontmatter includes:
+When an agent's skills declare `allowed-tools`, the agent can only use the tools listed there. If it needs to run commands, add `Bash` to your SKILL.md frontmatter:
 
 ```yaml
-allowed-tools: /dev/fs /dev/shell
+allowed-tools: Read Write Edit Glob Grep Bash
 ```
 
 ### Timeout errors
 
-LLM calls timeout after the configured `TimeoutMs`. Increase with `--max-steps` or check your network connection to the LLM provider.
+LLM calls time out after 5 minutes by default, or 15 minutes for CLI providers. Set `timeout_sec` (in seconds) for the provider in `providers.yaml`, or check your network connection to the LLM provider.
 
 ---
 

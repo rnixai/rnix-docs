@@ -29,8 +29,8 @@ This tutorial walks you through using Rnix Compose to orchestrate multiple agent
 We will build a code review workflow with three stages:
 
 1. **Analyzer** — reads code files and outputs a code quality analysis
-2. **Doc Generator (doc-gen)** — generates improvement documentation based on the analysis
-3. **Checker** — verifies the quality of the analysis and documentation
+2. **Doc Generator (doc-gen)** — writes improvement suggestions based on the analysis
+3. **Checker** — verifies the quality of the suggestions
 
 ### DAG Dependencies
 
@@ -40,11 +40,11 @@ analyzer ──→ doc-gen ──→ checker
 
 `doc-gen` depends on `analyzer` completing first, and `checker` depends on `doc-gen` completing first. This is a simple linear DAG.
 
-The Rnix Compose DAG scheduling engine automatically resolves dependencies and determines execution order through topological sorting. If the dependency graph allows parallelism (e.g., both A and B depend on C, then A and B can execute in parallel), the engine schedules them concurrently.
+Compose starts each agent as soon as the agents it depends on are done. Agents that do not depend on each other run at the same time: if both A and B depend on C, they start together when C is done.
 
 ### Preparing Agents
 
-You can reuse the Agent from Tutorial 1 or use the existing `code-analyst`. This tutorial uses the built-in `code-analyst` Agent and the default Agent (no additional setup needed).
+This tutorial uses the built-in `code-analyst` agent and the default agent, so there is nothing to create.
 
 ---
 
@@ -61,11 +61,11 @@ agents:
     intent: "Analyze code quality of src/server.go"
     agent: "code-analyst"
   doc-gen:
-    intent: "Generate improvement documentation based on analysis results"
+    intent: "Write improvement suggestions based on the analysis results"
     depends_on:
       analyzer: completed
   checker:
-    intent: "Verify the quality and completeness of analysis and recommendations"
+    intent: "Verify the quality and completeness of the recommendations"
     depends_on:
       doc-gen: completed
 ```
@@ -74,22 +74,22 @@ agents:
 
 | Field | Description |
 |-------|-------------|
-| `version` | Compose spec version (currently `"1.0"`) |
+| `version` | Always `"1.0"` |
 | `intent` | Overall workflow description |
-| `model` | Global default model (individual agents can override) |
-| `agents` | Agent definition map |
+| `model` | Default model for all agents (individual agents can override it) |
+| `agents` | Map of node name to node |
 | `agents.<name>.intent` | Task description for this agent |
-| `agents.<name>.agent` | Named agent definition to use (optional, defaults to generic agent) |
-| `agents.<name>.depends_on` | Dependencies: `<upstream_agent>: completed` |
+| `agents.<name>.agent` | Agent definition to use. Without it, an agent with the name of the node is used if there is one, otherwise the default agent |
+| `agents.<name>.depends_on` | Dependencies: `<upstream node>: completed` |
+
+A misspelled field is an error. See [Compose Orchestration](/guide/compose#file-reference) for all fields.
 
 ### How the DAG Scheduling Engine Works
 
-After reading `compose.yaml`, the Compose engine:
-
-1. **Parses the dependency graph** — builds a directed acyclic graph (DAG) from all agents and `depends_on` relationships
-2. **Topological sort** — determines execution layers (agents with no dependencies go in layer 1, those depending on them in layer 2, etc.)
-3. **Layer-level parallelism** — agents in the same layer execute concurrently
-4. **Result passing** — upstream agent output is injected into downstream agent context
+1. **Parses the dependency graph** — a cycle or an unknown node in `depends_on` is an error
+2. **Starts agents as they become ready** — first those without dependencies, then each one whose dependencies have completed
+3. **Passes results on** — an agent gets the output of its **direct** dependencies in its system prompt. Here `checker` sees the output of `doc-gen`, but not that of `analyzer`; to pass it on as well, add `analyzer: completed` to its `depends_on`
+4. **Skips after failures** — if an agent fails, the agents that depend on it are skipped
 
 ---
 
@@ -99,28 +99,29 @@ After reading `compose.yaml`, the Compose engine:
 rnix compose up
 ```
 
-The Compose engine launches the workflow:
+The first line appears at once, the rest when all agents are done:
 
 ```
-compose | Code review workflow | starting
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[layer 1/3] analyzer
-  PID 5 | code-analyst | running...
-  PID 5 | completed | 0 | 3.8s | 1,450 tokens ✓
+[compose] Starting orchestration: "Code review workflow"
+[compose] [1/3] analyzer: done (0)
+[compose] [2/3] doc-gen: done (0)
+[compose] [3/3] checker: done (0)
+[compose] Orchestration complete
 
-[layer 2/3] doc-gen
-  PID 6 | default | running...
-  PID 6 | completed | 0 | 4.2s | 1,180 tokens ✓
+  Agent            Status     Exit   Tokens   Duration
+  ──────────────── ────────── ────── ──────── ────────
+  analyzer         done       0      1.4k     3.8s
+  doc-gen          done       0      1.2k     4.2s
+  checker          done       0      890      2.5s
 
-[layer 3/3] checker
-  PID 7 | default | running...
-  PID 7 | completed | 0 | 2.5s | 890 tokens ✓
+  Total: 3 agents | 3 succeeded | 0 failed | 0 skipped
+  Tokens: 3.5k | Duration: 10.5s
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-compose | completed | 3/3 agents | 10.5s | 3,520 tokens
+[checker]
+The suggestions are complete and correct. ...
 ```
 
-Each agent executes in DAG order, with downstream agents automatically receiving upstream agent output as context.
+At the end you see the output of the agents that no other agent depends on, here `checker`.
 
 ---
 
@@ -132,24 +133,22 @@ While the workflow is running, open another terminal and run:
 rnix top
 ```
 
-You will see a TUI (Terminal User Interface) displaying real-time status of all processes:
+You will see a list of the running processes:
 
 ```
-rnix top — Real-time Monitor                      Refresh: 1s
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID  STATE    AGENT         TOKENS   ELAPSED  INTENT
-5    running  code-analyst  1,200    2.3s     Analyze src/server.go…
-6    created  default       0        -        Generate improvement docs…
-7    created  default       0        -        Verify analysis quality…
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Processes: 3 | Running: 1 | Waiting: 2 | Completed: 0
-Total tokens: 1,200 | Elapsed: 2.3s
+rnix top — 1 active | Tokens: 1,200 | Up: 2.3s
+
+  PID   PPID  STATE     AGENT                 TOKENS  ELAPSED
+  ──────────────────────────────────────────────────────────────
+▸ 5     0     running   code-analysis          1,200     2.3s
+
+  [Enter: dashboard | K: kill | q: quit | ↑↓/jk: navigate]
 ```
 
-`rnix top` refreshes continuously. You can observe in real-time:
-- Which agents are running (`running`)
-- Which are waiting for dependencies (`created`)
-- Token consumption and execution time
+The list is refreshed twice a second. Things to know when reading it:
+- The `AGENT` column shows the skills of the process
+- Only agents that have started are listed. `doc-gen` and `checker` appear when it is their turn
+- `Up` is the time since you opened `rnix top`
 
 Press `q` to exit `rnix top`.
 
@@ -159,51 +158,56 @@ Press `q` to exit `rnix top`.
 
 ### View Compose Output
 
-After `rnix compose up` completes, it outputs an execution summary for each agent. For more detailed results, use JSON output:
+To get the output of every agent, use JSON output. This runs the workflow again:
 
 ```bash
 rnix compose up --json
 ```
 
-The JSON output contains complete results for each agent:
+The command prints one line; formatted, it looks like this:
 
 ```json
 {
   "ok": true,
   "data": {
-    "intent": "Code review workflow",
     "agents": [
-      {"name": "analyzer", "pid": 5, "exit_code": 0, "elapsed_ms": 3800, "tokens": 1450},
-      {"name": "doc-gen", "pid": 6, "exit_code": 0, "elapsed_ms": 4200, "tokens": 1180},
-      {"name": "checker", "pid": 7, "exit_code": 0, "elapsed_ms": 2500, "tokens": 890}
+      {"name": "analyzer", "status": "done", "exit_code": 0, "tokens_used": 1450, "elapsed_ms": 3800, "output": "..."},
+      {"name": "doc-gen", "status": "done", "exit_code": 0, "tokens_used": 1180, "elapsed_ms": 4200, "output": "..."},
+      {"name": "checker", "status": "done", "exit_code": 0, "tokens_used": 890, "elapsed_ms": 2500, "output": "..."}
     ],
-    "total_elapsed_ms": 10500,
-    "total_tokens": 3520
+    "summary": {
+      "total": 3,
+      "succeeded": 3,
+      "failed": 0,
+      "skipped": 0,
+      "total_tokens": 3520,
+      "total_elapsed_ms": 10500
+    }
   }
 }
 ```
 
 ### View Reasoning Logs
 
-Use `rnix log` to view each agent's reasoning process:
+To follow the reasoning of an agent while it runs, take its PID from `rnix top` or `rnix ps`:
 
 ```bash
-rnix log
+rnix log 5
 ```
 
-Logs are grouped by time and process, showing each agent's reasoning steps and decisions.
+For a finished agent, use `rnix strace 5`, which also shows recorded events. `rnix ps -a` lists finished processes.
 
 ---
 
 ## Step 6: Cleanup
 
-If the workflow fails midway or needs to be stopped, use:
+Finished agents need no cleanup. To stop a workflow that is still running, press Ctrl+C in its terminal, or run this in another one:
 
 ```bash
 rnix compose down
 ```
 
-This terminates all compose-spawned processes and cleans up resources.
+This stops the processes that were started from the same compose file, suspended ones included.
 
 ---
 
@@ -214,72 +218,58 @@ This terminates all compose-spawned processes and cleans up resources.
 For simple linear workflows, you can use pipe syntax instead of a compose file:
 
 ```bash
-rnix -i 'spawn "Analyze src/server.go" --agent=code-analyst | spawn "Generate improvement docs" | spawn "Quality check"'
+rnix -i 'spawn "Analyze src/server.go" --agent=code-analyst | spawn "Write improvement suggestions" | spawn "Check the suggestions"'
 ```
 
-The pipe operator `|` automatically injects the previous agent's output as the next agent's `[PIPE_INPUT]` context.
+The pipe operator `|` puts the previous agent's result in front of the next agent's intent, as a `[PIPE_INPUT]` block. Only the last result is shown.
 
-### Using Variables and Environment Passing
+### Using Variables
 
-Combine with AgentShell environment variables for more flexible workflows:
+Scripts can use variables, for example to change the target in one place:
 
 ```bash
 rnix -i '
 export TARGET=./src/server.go
-spawn "Analyze $TARGET code quality" --agent=code-analyst | spawn "Generate improvement docs"
+spawn "Analyze the code quality of $TARGET" --agent=code-analyst | spawn "Write improvement suggestions"
 '
 ```
 
-Or use environment in `compose.yaml`:
-
-```yaml
-agents:
-  analyzer:
-    intent: "Analyze code quality"
-    agent: "code-analyst"
-```
+Compose files do not have variables; write the value into the `intent`.
 
 ### Using if/else Conditional Branching
 
-Generate a fix plan when issues are found, otherwise output a passing report:
+Longer scripts are easier to keep in a file. Save this as `review.ash`:
 
-```
-result = spawn "Analyze src/server.go" --agent=code-analyst
-if $result.exitcode == 0
-  spawn "Generate passing report"
+```bash
+review = spawn "Review src/server.go. Answer PASS or FAIL in the last line" --agent=code-analyst --result-last-line
+if $review == PASS
+  spawn "Write a short approval note for src/server.go"
 else
-  spawn "Generate fix plan" on-error spawn "Log analysis failure"
+  spawn "Write a plan to fix the problems in src/server.go" on-error spawn "Explain why the plan could not be written"
 end
 ```
 
-AgentShell supports full control structures:
-- **`if/else/end`** — conditional branching based on upstream results
-- **`on-error`** — inline error handling (automatically executes fallback on failure)
-- **Variable assignment** — `result = spawn "..."` captures execution results
-- **Property access** — `$result.exitcode` accesses the exit code
-
-### rnix compose down
-
-If a workflow has lingering processes (e.g., a hung agent), use `compose down` to force cleanup:
+Run it with:
 
 ```bash
-rnix compose down
+rnix run review.ash
 ```
+
+- **`if/else/end`** — branches on a result
+- **`--result-last-line`** — keeps only the last line of the answer, so it can be compared
+- **Variable assignment** — `review = spawn "..."` keeps the result; `$review.exitcode` is the exit code
+- **`on-error`** — runs another agent if this one fails
+
+See [AgentShell](/guide/agentshell) for loops, functions, and parallel execution.
 
 ---
 
 ## Next Steps
 
-Congratulations! You have mastered multi-agent orchestration. Continue to the next tutorial to explore how Rnix's emergent intelligence works.
-
-### Further Learning
-
 - [Tutorial 4: Observing Intelligence Emergence](/tutorials/observing-emergence) — watch stem cell differentiation, reputation, and synergy in action
-- [Core Concepts](/guide/concepts) — deep understanding of Rnix's OS design philosophy
-- [Reference Manual](/reference/) — complete definitions for all Syscalls, VFS paths, and CLI commands
+- [Compose Orchestration](/guide/compose) — token budgets, tool limits, SLA, and resuming failed nodes
 
 ## Related Documentation
 
 - [Core Concepts](/guide/concepts) — mental model for processes, VFS, and Skills
-- [Reference Manual: CLI Commands](/reference/) — complete parameters for compose up/down, top, and log
-- [Reference Manual: IPC Architecture](/reference/) — Compose engine's internal communication mechanism
+- [CLI Reference](/reference/cli) — all parameters of compose, top, and log

@@ -104,11 +104,10 @@ Create `.rnix/skills/code-summarizer/SKILL.md` with the following content:
 name: code-summarizer
 description: >
   Reads source code files and generates concise summaries. Useful for quickly understanding the purpose and structure of a code file.
-allowed-tools: /dev/fs
+allowed-tools: Read Glob Grep
 metadata:
   author: my-team
   version: "1.0"
-  tags: "code, summary"
 ---
 
 # Code Summarizer
@@ -119,17 +118,14 @@ Use this Skill when a user needs to quickly understand the purpose, structure, a
 
 ## Workflow
 
-1. Read the user-specified source code file via /dev/fs
+1. Read the user-specified source code file with Read
 2. Analyze the code structure: package name, imports, exported types, function signatures
 3. Generate a concise summary including file purpose, core types, and key functions
 
 ## Tool Usage Guide
 
-### /dev/fs -- Filesystem Access
-
-Used to read target source code files:
-- Read the user-specified file to obtain the full source code
-- If additional context is needed, read related files in the same directory
+- **Read**: read the user-specified file to obtain the full source code
+- **Glob** and **Grep**: if additional context is needed, find related files in the same directory
 
 ## Output Format
 
@@ -148,34 +144,33 @@ A `SKILL.md` consists of two parts:
 
 | Field | Description |
 |-------|-------------|
-| `name` | Unique identifier for the Skill |
-| `description` | Short description (used during the discovery phase, ~100 tokens) |
-| `allowed-tools` | Space-separated whitelist of VFS device paths |
-| `metadata.version` | Version number |
-| `metadata.tags` | Comma-separated tags string (used for search and categorization) |
+| `name` | Unique identifier for the Skill; use the name of the directory |
+| `description` | What the Skill does and when to use it (required) |
+| `allowed-tools` | The tools the Skill needs, separated by spaces |
+| `metadata` | Free-form information such as author and version; Rnix does not use it |
 
 **Body (Markdown Content)**: Detailed instructions for the Skill, injected into the agent's system prompt during the activation phase.
 
 ### allowed-tools and VFS Path Mapping
 
-The `allowed-tools` field determines which VFS devices the agent is permitted to access. This is Rnix's security mechanism -- a Skill can only use the tools it explicitly declares.
+The `allowed-tools` field determines which tools an agent with this Skill may use. If an agent has several Skills, it may use the tools of all of them. Behind each tool is a VFS device:
 
-| Device Path | Capability |
-|-------------|------------|
-| `/dev/fs` | Read/write the host filesystem |
-| `/dev/shell` | Execute shell commands |
-| `/dev/llm/deepseek` | Invoke LLM inference |
+| Tools | VFS Device | Capability |
+|-------|------------|------------|
+| `Read`, `Glob`, `Grep` | `/dev/fs` | Read and search files |
+| `Write`, `Edit` | `/dev/fs` | Change files |
+| `Bash` | `/dev/shell` | Execute shell commands |
 
-Our `code-summarizer` only needs to read files, so it declares only `/dev/fs`.
+Our `code-summarizer` only needs to read files, so it declares `Read`, `Glob` and `Grep`. An attempt to call `Write` or `Bash` is denied.
 
 ### Progressive Loading Strategy
 
-Rnix loads Skills in two phases to optimize token consumption:
+Rnix loads Skills in two phases to save tokens:
 
-1. **Discovery Phase** -- Only the frontmatter is read (~100 tokens) to determine whether the Skill is a match
-2. **Activation Phase** -- The full body is read (< 5000 tokens) and injected into the system prompt
+1. **Discovery Phase** -- Only the frontmatter is read, to list Skills and to decide whether one matches a task
+2. **Activation Phase** -- The full body is read and added to the system prompt
 
-This means the frontmatter's `description` field must be precise enough for Rnix to make correct matching decisions during the discovery phase.
+An agent that lists a Skill in `agent.yaml`, like the one in the next step, always activates it. The default agent picks Skills by the words in `name` and `description`, so write a precise `description`.
 
 ---
 
@@ -209,10 +204,10 @@ skills:
 |-------|-------------|
 | `name` | Unique identifier for the Agent |
 | `description` | Short description of the Agent |
-| `models.provider` | LLM provider (matches a key in `providers.yaml`) |
+| `models.provider` | LLM provider (a provider `name` from `providers.yaml`) |
 | `models.preferred` | Preferred model |
 | `models.fallback` | Fallback model (optional) |
-| `skills` | List of referenced Skills (corresponding to the Skill's `name` field) |
+| `skills` | List of referenced Skills (the names of their directories) |
 
 ### Write instructions.md
 
@@ -239,13 +234,13 @@ At this point, you have built the Rnix capability hierarchy:
 Process (runtime instance)
   └── Agent (identity: summarizer)
         └── Skill (capability: code-summarizer)
-              └── Tools (device: /dev/fs)
+              └── Tools (Read, Glob, Grep → /dev/fs)
 ```
 
 - **Process** is a runtime instance -- each `rnix -i` invocation creates one
 - **Agent** defines "who I am" -- the role and model preferences
 - **Skill** defines "what I can do" -- knowledge and tool permissions
-- **Tools** are VFS devices -- the actual execution capabilities
+- **Tools** do the actual work, through VFS devices
 
 ---
 
@@ -259,31 +254,29 @@ Use the `--agent` flag to specify the Agent you just created:
 rnix -i "Summarize the code structure of src/server.go" --agent=summarizer
 ```
 
-You should see output similar to the following:
+You should see output similar to the following (the agent's answer will differ):
 
 ```
-PID 1 | summarizer | running
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[kernel] spawning PID 1 (uuid: …5b2c9e, deepseek/deepseek-flash)...
+[agent/1] step 1: /dev/fs → package main  import (     "fmt"     "net/http"     "os/exec...
+══ Result ══════════════════════════════════════════════════════════════════════
+  ## Summary: src/server.go
 
-## Summary: src/server.go
+  **File Purpose:** HTTP server with two endpoints: a greeting and a command runner.
 
-**File Purpose:** HTTP server entry point with two endpoints: a greeting handler and a command runner.
-
-**Core Types:**
-- (none — this is a main package with standalone functions)
-
-**Key Functions:**
-- handler(w, r) — Handles /hello requests, reads "name" query parameter
-- runCommand(w, r) — Handles /run requests, executes shell commands
-- main() — Registers HTTP handlers and starts the server on :8080
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID 1 | completed | 0 | 3.2s | 1,240 tokens
+  **Key Functions:**
+  - handler(w, r) — Handles /hello requests, reads the "name" query parameter
+  - runCommand(w, r) — Handles /run requests, executes shell commands
+  - main() — Registers the handlers and starts the server on :8080
+════════════════════════════════════════════════════════════════════════════════
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 1240 | elapsed: 3.2s
 ```
+
+Every tool call is shown as a step. The last line has the exit code, the provider and model, the tokens and the time.
 
 ### View Process Status
 
-While the agent is running, you can view the process list with `rnix ps`. After the agent finishes, processes are automatically reaped -- use `rnix ps -a` to show all processes including completed ones:
+While the agent is running, `rnix ps` shows it in the process list. Add `-a` to include finished processes:
 
 ```bash
 rnix ps -a
@@ -292,42 +285,43 @@ rnix ps -a
 Example output:
 
 ```
-  PID   UUID          STATE       SKILL                     TOKENS   ACTIVE        ELAPSED
-─────   ───────────   ─────────   ───────────────   ──────────────   ──────────   ────────
-    —   abcdef12...   dead        code-summarizer            1,240   —               3.2s
+  PID   UUID      STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ───────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   …5b2c9e   dead        code-summarizer            1,240   —                   3.2s
+
+0 active, 1 dead, 1 total
 ```
+
+About a minute after the process has ended, its PID is released and shown as `—`. The UUID stays.
 
 ### Use strace to View Syscall Traces
 
-`rnix strace` lets you trace every system call made by the agent in real time -- operations such as Open, Read, and Write are all recorded:
+`rnix strace` shows the system calls of an agent, such as Open, Read and Write. For a running process it follows them live; for a finished one it shows the recorded calls:
 
 ```bash
 rnix strace 1
 ```
 
-Example output:
+Example output (shortened):
 
 ```
-[  0.001s] Spawn(agent="summarizer", intent="Summarize the code structure of src/server.go") → 1    1ms
-[  0.002s] CtxAlloc() → 1    0µs
-[  0.003s] Open(flags=1, path="/lib/skills/code-summarizer/SKILL.md") → 3    0µs
-[  0.003s] Read(fd=3, length=1048576) → 892    0µs
-[  0.004s] Close(fd=3) → <nil>    0µs
-[  0.005s] Open(flags=2, path="/dev/llm/deepseek") → 4    0µs  ← LLM call
-[  0.006s] Write(fd=4, size=1234) → <nil>    2.80s  ← slow operation
-[  0.006s] Read(fd=4, length=1048576) → 1560    2ms
-[  0.007s] Close(fd=4) → <nil>    0µs
-[  0.008s] Open(flags=1, path="/dev/fs") → 5    0µs
-[  0.008s] Read(fd=5, length=1048576) → 2048    1ms
-[  0.009s] Close(fd=5) → <nil>    0µs
+[  0.001s] CtxAlloc(size=0) → 1    0µs
+[  0.001s] Open(flags=2, path="/dev/llm/deepseek") → 3    12µs  ← LLM call
+[  0.002s] ConfigResolve(provider=deepseek [agent], model=deepseek-flash [agent])    0µs
+[  0.002s] Spawn(agent="summarizer", allowed_devices=[/dev/fs], intent="Summarize the code structure of src/server.go", skills=[code-summarizer]) → 1    1ms
+[  1.410s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=5120) → <nil>    1.40s  ← slow op
+[  1.415s] Open(flags=0, path="/dev/fs/src/server.go") → 4    20µs
+[  1.415s] Read(fd=4, length=1048576) → 500    90µs
+[  1.415s] Close(fd=4) → <nil>    1µs
+[  3.190s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=6010) → <nil>    1.77s  ← slow op
 ```
 
-From the strace output, you can clearly see:
-1. The kernel first loaded the `code-summarizer` Skill (reading `/lib/skills/code-summarizer/SKILL.md`, 892 bytes)
-2. Then it invoked the LLM (`/dev/llm/deepseek`) for inference -- Write sends the request, Read retrieves the response
-3. The LLM instructed reading the target file (`/dev/fs`, 2048 bytes)
-4. All operations go through the VFS, and the `allowed-tools: /dev/fs` declaration in the Skill controls access permissions
-5. The return value of Read is the **byte count** (e.g., `→ 2048`), not the file content itself
+What the output tells you:
+1. The LLM is a device too: `/dev/llm/deepseek` is opened once and stays open as fd 3
+2. `ConfigResolve` shows which provider and model are used and where the choice came from, here the agent
+3. `Spawn` lists the Skills of the process and the devices behind its tools
+4. The first Write to fd 3 sends the request to the LLM and waits for the answer. The LLM asks for the target file, which is read through `/dev/fs`; the second Write sends the file's content back
+5. The result of the file's Read is its size in **bytes**, not the content
 
 ---
 
@@ -355,11 +349,10 @@ Create the following file structure:
 name: code-summarizer
 description: >
   Reads source code files and generates concise summaries. Useful for quickly understanding the purpose and structure of a code file.
-allowed-tools: /dev/fs
+allowed-tools: Read Glob Grep
 metadata:
   author: my-team
   version: "1.0"
-  tags: "code, summary"
 ---
 
 # Code Summarizer
@@ -370,15 +363,13 @@ Use this Skill when a user needs to quickly understand the purpose, structure, a
 
 ## Workflow
 
-1. Read the user-specified source code file via /dev/fs
+1. Read the user-specified source code file with Read
 2. Analyze the code structure: package name, imports, exported types, function signatures
 3. Generate a concise summary
 
 ## Tool Usage Guide
 
-### /dev/fs -- Filesystem Access
-
-Used to read target source code files.
+Use Read for the target file, Glob and Grep to find related files.
 
 ## Output Format
 
@@ -419,7 +410,7 @@ rnix -i "Summarize the code structure of src/server.go" --agent=summarizer
 
 ### Expected Output
 
-The agent reads `src/server.go` and outputs a structured code summary report. The output line will show `deepseek/deepseek-flash` as the provider/model.
+The agent reads `src/server.go` and outputs a structured code summary report. The last line shows `deepseek/deepseek-flash` as the provider and model.
 
 ---
 
@@ -427,35 +418,43 @@ The agent reads `src/server.go` and outputs a structured code summary report. Th
 
 ### Skill Not Found
 
-**Symptom:** Runtime error `skill not found: code-summarizer`
+**Symptom:** The process does not start; the error contains `failed to load skill "code-summarizer" referenced by agent "summarizer"` and the directories that were searched
 
-**Cause:** The Skill directory name or the `name` field in SKILL.md does not match the Agent's `skills` list.
+**Cause:** There is no directory of that name in the Skill directories, or its `SKILL.md` is invalid.
 
-**Solution:** Verify that the `name` field in `.rnix/skills/code-summarizer/SKILL.md` is set to `code-summarizer`, matching `skills: [code-summarizer]` in `agent.yaml`.
+**Solution:** Verify that `.rnix/skills/code-summarizer/SKILL.md` exists and that the directory name matches `skills` in `agent.yaml`. `rnix skill list` shows the Skills that Rnix finds, with warnings about invalid ones.
 
 ### Agent Loading Failure
 
-**Symptom:** Error `agent not found: summarizer`
+**Symptom:** Error `agent directory not found: summarizer`
 
-**Cause:** The Agent directory name does not match the `--agent=summarizer` parameter.
+**Cause:** The Agent directory name does not match the `--agent=summarizer` parameter, or you are not inside the project.
 
-**Solution:** Verify that the directory is `.rnix/agents/summarizer/` and that it contains an `agent.yaml` file.
+**Solution:** Verify that the directory is `.rnix/agents/summarizer/` and that it contains both `agent.yaml` and `instructions.md`.
 
-### Permission Error (PERMISSION)
+### Tool Not Allowed
 
-**Symptom:** `[ERR]` lines in strace output with error code `PERMISSION`
+**Symptom:** The agent reports, or `rnix strace` shows, `permission denied: tool "Bash" is not in this process's allowed tools [Glob Grep Read]`
 
-**Cause:** The Skill's `allowed-tools` does not include a VFS device path that the agent actually accesses.
+**Cause:** The agent tried a tool that no Skill of the agent declares.
 
-**Solution:** Check the `allowed-tools` field in `SKILL.md` and add the missing device paths. See [Tutorial 2: Debugging Your First Bug](debugging-first-bug.md) for details.
+**Solution:** If the agent needs the tool, add it to `allowed-tools` in `SKILL.md`. See [Tutorial 2: Debugging Your First Bug](debugging-first-bug.md) for details.
+
+### No Known Tool
+
+**Symptom:** The process does not start; the error contains `declares allowed tools [...] but none is a known tool name`
+
+**Cause:** Every name in `allowed-tools` is misspelled or unknown.
+
+**Solution:** Use the exact tool names, such as `Read`, `Grep` or `Bash`.
 
 ### SKILL.md Format Error
 
-**Symptom:** Error indicating YAML parsing failure
+**Symptom:** `SKILL.md must start with ---`, `SKILL.md missing closing ---`, or a YAML parsing error
 
 **Cause:** Incorrect frontmatter format (missing `---` delimiters, indentation errors, etc.).
 
-**Solution:** Ensure that SKILL.md begins and ends with `---` wrapping the YAML frontmatter, and that the YAML syntax is correct.
+**Solution:** Ensure that the frontmatter at the top of SKILL.md is enclosed by two `---` lines, and that the YAML syntax is correct.
 
 ---
 
@@ -467,4 +466,4 @@ The agent reads `src/server.go` and outputs a structured code summary report. Th
 ## Related Documentation
 
 - [Core Concepts: Skill](/guide/concepts) -- The Skill conceptual model and four-layer capability architecture
-- [Reference: Agent and Skill Manifests](/reference/) -- Complete field descriptions for agent.yaml and SKILL.md
+- [Reference: Agent and Skill Manifests](/reference/agents-skills) -- Complete field descriptions for agent.yaml and SKILL.md

@@ -18,7 +18,7 @@ hero:
 
 features:
   - title: 一切皆进程
-    details: 每次智能体执行都是进程，拥有独立 PID、状态机、FD 表、线程和协程。IPC 消息、管道、信号和进程组实现多智能体协作。
+    details: 每次智能体执行都是进程，拥有独立的 PID、状态机和 FD 表。子进程、管道和信号实现多智能体协作。
   - title: 一切皆文件
     details: LLM、文件系统、Shell、MCP 工具统一为 VFS 设备。多 Provider LLM 支持，rnix serve 提供 OpenAI 兼容网关。
   - title: 自主智能体
@@ -26,6 +26,6 @@ features:
   - title: 深度调试工具链
     details: strace、GDB 风格交互式调试器、时间旅行回放与 fork-continue、分布式因果追踪、可视化 TUI 面板、agtest 回归测试。
   - title: 更多在指南中
-    details: "Compose 与 AgentShell、Token 经济与安全、MCP 集成与完整平台 — 从[快速上手](/zh/guide/quick-start)或[核心概念](/zh/guide/concepts)开始。"
+    details: "Compose 与 AgentShell、Token 经济与安全、MCP 集成与完整平台 — 从快速上手开始。"
     link: /zh/guide/quick-start
 ---

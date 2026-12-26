@@ -96,7 +96,7 @@ The check runs when the node is done and does not stop or fail it. A node that f
 
 ## Agent Reputation
 
-Every SLA check adds to the record of the agent. Runs without an `sla` are not recorded.
+Rnix records every run of a named agent, successful if the exit code is 0. A Compose node with an `sla` adds a second record: whether it met the SLA.
 
 ```bash
 $ rnix reputation code-analyst
@@ -115,7 +115,7 @@ The score is between 0 and 1:
 
 | Part | Weight | Meaning |
 |------|--------|---------|
-| Success rate | 70% | How often the agent met its SLA |
+| Success rate | 70% | Share of successful records |
 | Steady token usage | 30% | Average usage compared with the most expensive run |
 
 An agent without records has a score of 0.5. The trend compares the last five runs with all of them.
@@ -164,7 +164,7 @@ SKILLS                    SUCCESS  AVG TOKENS  EXECUTIONS   VS SOLO  TOKEN GAIN 
 code-analysis,security-scan  92.0%       2,100          25    +14.0%      +12.5%  recommended
 ```
 
-Rnix records how combinations of skills do, from Compose nodes with an `sla` and from the default agent. `VS SOLO` and `TOKEN GAIN` compare a combination with its skills on their own. A combination is recommended if its success rate is more than 10 percentage points higher.
+Rnix records how combinations of skills do whenever a process with skills ends. `VS SOLO` and `TOKEN GAIN` compare a combination with its skills on their own. A combination is recommended if its success rate is more than 10 percentage points higher.
 
 ### Effect on the Default Agent
 

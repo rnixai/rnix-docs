@@ -104,11 +104,10 @@ mkdir -p .rnix/skills/code-summarizer
 name: code-summarizer
 description: >
   读取源代码文件并生成简明摘要。用于快速了解代码文件的功能和结构。
-allowed-tools: /dev/fs
+allowed-tools: Read Glob Grep
 metadata:
   author: my-team
   version: "1.0"
-  tags: "code, summary"
 ---
 
 # Code Summarizer
@@ -119,17 +118,14 @@ metadata:
 
 ## 工作流程
 
-1. 通过 /dev/fs 读取用户指定的源代码文件
+1. 用 Read 读取用户指定的源代码文件
 2. 分析代码结构：包名、导入、导出类型、函数签名
 3. 生成简明摘要，包含文件用途、核心类型和关键函数
 
 ## 工具使用指南
 
-### /dev/fs — 文件系统访问
-
-用于读取目标源代码文件：
-- 读取用户指定的文件获取完整源码
-- 如需上下文，可读取同目录的相关文件
+- **Read**：读取用户指定的文件，获取完整源码
+- **Glob** 和 **Grep**：需要更多上下文时，查找同目录的相关文件
 
 ## 输出格式
 
@@ -148,34 +144,33 @@ metadata:
 
 | 字段 | 说明 |
 |------|------|
-| `name` | Skill 的唯一标识名 |
-| `description` | 简短描述（用于发现阶段，~100 tokens） |
-| `allowed-tools` | 空格分隔的 VFS 设备路径白名单 |
-| `metadata.version` | 版本号 |
-| `metadata.tags` | 逗号分隔的标签字符串（用于搜索和分类） |
+| `name` | Skill 的唯一标识名，与目录名一致 |
+| `description` | 做什么、何时使用（必填） |
+| `allowed-tools` | Skill 需要的工具，用空格分隔 |
+| `metadata` | 作者、版本等自由填写的信息，Rnix 不使用 |
 
 **Body（Markdown 正文）**：Skill 的详细指令，在激活阶段注入智能体的系统提示词。
 
 ### allowed-tools 与 VFS 路径映射
 
-`allowed-tools` 字段决定了智能体被允许访问哪些 VFS 设备。这是 Rnix 的安全机制——Skill 只能使用它声明的工具。
+`allowed-tools` 字段决定带有此 Skill 的智能体可以使用哪些工具。有多个 Skill 时，可以使用它们各自声明的全部工具。每个工具背后是一个 VFS 设备：
 
-| 设备路径 | 能力 |
-|----------|------|
-| `/dev/fs` | 读写宿主文件系统 |
-| `/dev/shell` | 执行 Shell 命令 |
-| `/dev/llm/deepseek` | 调用 LLM 推理 |
+| 工具 | VFS 设备 | 能力 |
+|------|----------|------|
+| `Read`、`Glob`、`Grep` | `/dev/fs` | 读取和搜索文件 |
+| `Write`、`Edit` | `/dev/fs` | 修改文件 |
+| `Bash` | `/dev/shell` | 执行 Shell 命令 |
 
-我们的 `code-summarizer` 只需要读取文件，所以只声明了 `/dev/fs`。
+我们的 `code-summarizer` 只需要读取文件，所以只声明了 `Read`、`Glob` 和 `Grep`。调用 `Write` 或 `Bash` 会被拒绝。
 
 ### 渐进式加载策略
 
-Rnix 采用两阶段加载 Skill 以优化 token 消耗：
+Rnix 分两阶段加载 Skill 以节省 token：
 
-1. **发现阶段** — 只读取 frontmatter（~100 tokens），用于判断 Skill 是否匹配
-2. **激活阶段** — 读取完整 body（< 5000 tokens），注入系统提示词
+1. **发现阶段** — 只读取 frontmatter，用于列出 Skill 和判断它是否匹配任务
+2. **激活阶段** — 读取完整 body，加入系统提示词
 
-这意味着 frontmatter 的 `description` 字段必须足够准确，让 Rnix 能在发现阶段做出正确的匹配决策。
+在 `agent.yaml` 中列出 Skill 的智能体（如下一步创建的）总会激活它。默认智能体则按 `name` 和 `description` 中的词挑选 Skill，所以 `description` 要写准确。
 
 ---
 
@@ -209,10 +204,10 @@ skills:
 |------|------|
 | `name` | Agent 的唯一标识名 |
 | `description` | Agent 的简短描述 |
-| `models.provider` | LLM 提供者（对应 `providers.yaml` 中的 key） |
+| `models.provider` | LLM 提供者（`providers.yaml` 中 provider 的 `name`） |
 | `models.preferred` | 首选模型 |
 | `models.fallback` | 降级模型（可选） |
-| `skills` | 引用的 Skill 列表（对应 Skill 的 `name` 字段） |
+| `skills` | 引用的 Skill 列表（Skill 的目录名） |
 
 ### 编写 instructions.md
 
@@ -239,13 +234,13 @@ skills:
 Process（运行时实例）
   └── Agent（身份：summarizer）
         └── Skill（能力：code-summarizer）
-              └── Tools（工具：/dev/fs）
+              └── Tools（Read、Glob、Grep → /dev/fs）
 ```
 
 - **Process** 是运行时实例——每次 `rnix -i` 创建一个
 - **Agent** 定义了"我是谁"——角色、模型偏好
 - **Skill** 定义了"我能做什么"——知识和工具权限
-- **Tools** 是 VFS 设备——实际的执行能力
+- **Tools** 通过 VFS 设备完成实际操作
 
 ---
 
@@ -259,31 +254,29 @@ Process（运行时实例）
 rnix -i "总结 src/server.go 的代码结构" --agent=summarizer
 ```
 
-你将看到类似以下的输出：
+你将看到类似以下的输出（智能体的回答会有所不同）：
 
 ```
-PID 1 | summarizer | running
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[kernel] spawning PID 1 (uuid: …5b2c9e, deepseek/deepseek-flash)...
+[agent/1] step 1: /dev/fs → package main  import (     "fmt"     "net/http"     "os/exec...
+══ Result ══════════════════════════════════════════════════════════════════════
+  ## 摘要: src/server.go
 
-## 摘要: src/server.go
+  **文件用途:** 提供两个端点的 HTTP 服务器：问候和执行命令。
 
-**文件用途:** Rnix 内核的核心实现，包含 Kernel 接口组合和 Spawn/reasonStep 主循环。
-
-**核心类型:**
-- KernelImpl — 内核实现结构体，组合了 ProcessManager、ContextManager、FileSystem 等子接口
-- Kernel — 内核顶层接口，嵌入所有子接口
-
-**关键函数:**
-- Spawn(intent, agent, opts) → PID — 创建并启动智能体进程
-- reasonStep(proc) → error — 单次推理步骤
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID 1 | completed | 0 | 3.2s | 1,240 tokens
+  **关键函数:**
+  - handler(w, r) — 处理 /hello 请求，读取查询参数 name
+  - runCommand(w, r) — 处理 /run 请求，执行 Shell 命令
+  - main() — 注册处理函数，在 :8080 启动服务器
+════════════════════════════════════════════════════════════════════════════════
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 1240 | elapsed: 3.2s
 ```
+
+每次工具调用显示为一个步骤。最后一行是退出码、提供商与模型、token 数和耗时。
 
 ### 查看进程状态
 
-在智能体运行期间，可以用 `rnix ps` 查看进程列表。进程完成后会被自动回收——使用 `rnix ps -a` 查看所有进程（包括已完成的）：
+智能体运行期间，用 `rnix ps` 可以在进程列表中看到它。加 `-a` 会包括已结束的进程：
 
 ```bash
 rnix ps -a
@@ -292,42 +285,43 @@ rnix ps -a
 输出示例：
 
 ```
-  PID   UUID          STATE       SKILL                     TOKENS   ACTIVE        ELAPSED
-─────   ───────────   ─────────   ───────────────   ──────────────   ──────────   ────────
-    —   abcdef12...   dead        code-summarizer            1,240   —               3.2s
+  PID   UUID      STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ───────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   …5b2c9e   dead        code-summarizer            1,240   —                   3.2s
+
+0 active, 1 dead, 1 total
 ```
+
+进程结束约一分钟后 PID 会被释放，显示为 `—`。UUID 不变。
 
 ### 使用 strace 查看 Syscall 追踪
 
-`rnix strace` 可以实时追踪智能体的每一个系统调用——Open、Read、Write 等操作都会被记录：
+`rnix strace` 显示智能体的系统调用，如 Open、Read、Write。进程运行时实时跟踪，结束后显示记录下来的调用：
 
 ```bash
 rnix strace 1
 ```
 
-输出示例：
+输出示例（有删减）：
 
 ```
-[  0.001s] Spawn(agent="summarizer", intent="总结 src/server.go 的代码结构") → 1    1ms
-[  0.002s] CtxAlloc() → 1    0µs
-[  0.003s] Open(flags=1, path="/lib/skills/code-summarizer/SKILL.md") → 3    0µs
-[  0.003s] Read(fd=3, length=1048576) → 892    0µs
-[  0.004s] Close(fd=3) → <nil>    0µs
-[  0.005s] Open(flags=2, path="/dev/llm/deepseek") → 4    0µs  ← LLM 调用
-[  0.006s] Write(fd=4, size=1234) → <nil>    2.80s  ← 慢操作
-[  0.006s] Read(fd=4, length=1048576) → 1560    2ms
-[  0.007s] Close(fd=4) → <nil>    0µs
-[  0.008s] Open(flags=1, path="/dev/fs") → 5    0µs
-[  0.008s] Read(fd=5, length=1048576) → 2048    1ms
-[  0.009s] Close(fd=5) → <nil>    0µs
+[  0.001s] CtxAlloc(size=0) → 1    0µs
+[  0.001s] Open(flags=2, path="/dev/llm/deepseek") → 3    12µs  ← LLM call
+[  0.002s] ConfigResolve(provider=deepseek [agent], model=deepseek-flash [agent])    0µs
+[  0.002s] Spawn(agent="summarizer", allowed_devices=[/dev/fs], intent="总结 src/server.go 的代码结构", skills=[code-summarizer]) → 1    1ms
+[  1.410s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=5120) → <nil>    1.40s  ← slow op
+[  1.415s] Open(flags=0, path="/dev/fs/src/server.go") → 4    20µs
+[  1.415s] Read(fd=4, length=1048576) → 500    90µs
+[  1.415s] Close(fd=4) → <nil>    1µs
+[  3.190s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=6010) → <nil>    1.77s  ← slow op
 ```
 
-从 strace 输出可以清楚看到：
-1. 内核先加载了 `code-summarizer` Skill（读取 `/lib/skills/code-summarizer/SKILL.md`，892 字节）
-2. 然后调用 LLM（`/dev/llm/deepseek`）进行推理——Write 发送请求，Read 获取响应
-3. LLM 指示读取目标文件（`/dev/fs`，2048 字节）
-4. 一切操作都通过 VFS 完成，Skill 声明的 `allowed-tools: /dev/fs` 控制了访问权限
-5. Read 的返回值是**字节数**（如 `→ 2048`），不是文件内容本身
+从输出可以看到：
+1. LLM 也是设备：`/dev/llm/deepseek` 只打开一次，之后一直用 fd 3
+2. `ConfigResolve` 显示使用的提供商和模型，以及由谁决定——这里是 agent
+3. `Spawn` 列出进程的 Skill 和其工具背后的设备
+4. 第一次对 fd 3 的 Write 把请求发给 LLM 并等待回答。LLM 要求读取目标文件，于是通过 `/dev/fs` 读取；第二次 Write 把文件内容发回给 LLM
+5. 读取文件的 Read 返回的是**字节数**，不是文件内容
 
 ---
 
@@ -355,11 +349,10 @@ rnix strace 1
 name: code-summarizer
 description: >
   读取源代码文件并生成简明摘要。用于快速了解代码文件的功能和结构。
-allowed-tools: /dev/fs
+allowed-tools: Read Glob Grep
 metadata:
   author: my-team
   version: "1.0"
-  tags: "code, summary"
 ---
 
 # Code Summarizer
@@ -370,15 +363,13 @@ metadata:
 
 ## 工作流程
 
-1. 通过 /dev/fs 读取用户指定的源代码文件
+1. 用 Read 读取用户指定的源代码文件
 2. 分析代码结构：包名、导入、导出类型、函数签名
 3. 生成简明摘要
 
 ## 工具使用指南
 
-### /dev/fs — 文件系统访问
-
-用于读取目标源代码文件。
+用 Read 读取目标文件，用 Glob 和 Grep 查找相关文件。
 
 ## 输出格式
 
@@ -427,35 +418,43 @@ rnix -i "总结 src/server.go 的代码结构" --agent=summarizer
 
 ### Skill 找不到
 
-**症状：** 运行时报错 `skill not found: code-summarizer`
+**症状：** 进程没有启动，错误信息包含 `failed to load skill "code-summarizer" referenced by agent "summarizer"` 和搜索过的目录
 
-**原因：** Skill 目录名或 SKILL.md 中的 `name` 字段与 Agent 的 `skills` 列表不匹配。
+**原因：** Skill 目录中没有这个名称的目录，或其中的 `SKILL.md` 无效。
 
-**解决：** 确认 `.rnix/skills/code-summarizer/SKILL.md` 的 `name` 字段值为 `code-summarizer`，与 `agent.yaml` 中 `skills: [code-summarizer]` 一致。
+**解决：** 确认 `.rnix/skills/code-summarizer/SKILL.md` 存在，且目录名与 `agent.yaml` 的 `skills` 一致。`rnix skill list` 会列出 Rnix 找到的 Skill，并对无效的给出警告。
 
 ### Agent 加载失败
 
-**症状：** 报错 `agent not found: summarizer`
+**症状：** 报错 `agent directory not found: summarizer`
 
-**原因：** Agent 目录名与 `--agent=summarizer` 参数不匹配。
+**原因：** Agent 目录名与 `--agent=summarizer` 参数不匹配，或当前不在项目目录内。
 
-**解决：** 确认目录为 `.rnix/agents/summarizer/`，且包含 `agent.yaml` 文件。
+**解决：** 确认目录为 `.rnix/agents/summarizer/`，且同时包含 `agent.yaml` 和 `instructions.md`。
 
-### 权限错误（PERMISSION）
+### 工具不被允许
 
-**症状：** strace 中看到 `[ERR]` 行，错误码为 `PERMISSION`
+**症状：** 智能体报告或 `rnix strace` 显示 `permission denied: tool "Bash" is not in this process's allowed tools [Glob Grep Read]`
 
-**原因：** Skill 的 `allowed-tools` 未包含智能体实际访问的 VFS 设备路径。
+**原因：** 智能体尝试使用的工具没有被它的任何 Skill 声明。
 
-**解决：** 检查 `SKILL.md` 的 `allowed-tools` 字段，添加缺失的设备路径。详见 [教程 2：调试第一个 bug](debugging-first-bug.md)。
+**解决：** 确实需要该工具时，把它加到 `SKILL.md` 的 `allowed-tools`。详见 [教程 2：调试第一个 bug](debugging-first-bug.md)。
+
+### 没有可识别的工具
+
+**症状：** 进程没有启动，错误信息包含 `declares allowed tools [...] but none is a known tool name`
+
+**原因：** `allowed-tools` 中的名称全部写错或不存在。
+
+**解决：** 使用准确的工具名，如 `Read`、`Grep`、`Bash`。
 
 ### SKILL.md 格式错误
 
-**症状：** 报错提示 YAML 解析失败
+**症状：** 报错 `SKILL.md must start with ---`、`SKILL.md missing closing ---` 或 YAML 解析错误
 
 **原因：** Frontmatter 格式不正确（缺少 `---` 分隔符、缩进错误等）。
 
-**解决：** 确认 SKILL.md 以 `---` 开头和结尾包裹 YAML frontmatter，且 YAML 语法正确。
+**解决：** 确认 SKILL.md 开头的 frontmatter 由两行 `---` 包裹，且 YAML 语法正确。
 
 ---
 
@@ -467,4 +466,4 @@ rnix -i "总结 src/server.go 的代码结构" --agent=summarizer
 ## 相关文档
 
 - [核心概念：Skill](/zh/guide/concepts) — Skill 的概念模型和四层能力架构
-- [参考手册：Agent 和 Skill 清单](/zh/reference/) — agent.yaml 和 SKILL.md 的完整字段说明
+- [参考手册：Agent 和 Skill 清单](/zh/reference/agents-skills) — agent.yaml 和 SKILL.md 的完整字段说明

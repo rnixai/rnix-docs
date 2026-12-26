@@ -1,143 +1,152 @@
 # Regression Testing (agtest)
 
-`rnix agtest` runs declarative behavior tests for AI agents — verifying that agents produce expected outputs, execute expected syscalls, and meet quality criteria.
+`rnix agtest` runs agents against test cases written in YAML and checks what they answer and what they do.
 
 ---
 
 ## Overview
 
-Agent behavior can be non-deterministic (LLM outputs vary). `agtest` provides a framework for **behavioral assertions** that verify agents perform correctly across runs.
+LLM output differs from run to run, so tests compare properties instead of exact text. A case can check three things:
 
-```bash
-$ rnix agtest tests/code-review.yaml
-Running 3 test cases...
-  ✓ basic-analysis          (2.3s, 1,234 tokens)
-  ✓ security-focus          (3.1s, 1,567 tokens)
-  ✗ multi-file-review       (4.5s, 2,100 tokens)
-    Assertion failed: output must contain "recommendations"
-    Actual output: "Analysis complete. No issues found."
-
-Results: 2 passed, 1 failed, 0 skipped
-```
+| Assertion | Checks |
+|-----------|--------|
+| `output` | Whether the answer contains or does not contain certain text |
+| `syscalls` | Whether the process made or avoided certain syscalls |
+| `quality` | Whether another LLM considers the answer good enough |
 
 ---
 
 ## Test Case Definition
 
-Tests are defined in declarative YAML:
+A file contains one suite with any number of cases:
 
 ```yaml
-# tests/code-review.yaml
-name: "Code review test suite"
-agent: "code-analyst"
-model: "deepseek-flash"
+version: "1.0"
+name: code-review
+tests:
+  - name: finds-hardcoded-secret
+    intent: "Review ./src/auth.go for security problems"
+    agent:
+      name: code-analyst
+    timeout: 120000
+    assert:
+      output:
+        contains: ["auth.go"]
+        not_contains: ["No issues found"]
+      syscalls:
+        includes: ["Open", "Read"]
+        excludes: ["Kill"]
 
-cases:
-  - name: "basic-analysis"
-    intent: "Analyze ./src/main.go for code quality"
-    assertions:
-      - type: reasoning
-        contains: ["code quality", "improvement"]
-      - type: syscall
-        sequence:
-          - syscall: Open
-            path_contains: "/dev/fs"
-          - syscall: Open
-            path_contains: "/dev/llm"
+  - name: gives-actionable-advice
+    intent: "Review ./src/server.go and list concrete improvements"
+    agent:
+      name: code-analyst
+    assert:
+      quality:
+        criteria: "Lists at least three specific, actionable recommendations"
 
-  - name: "security-focus"
-    intent: "Check ./src/auth.go for security vulnerabilities"
-    timeout: 30s
-    assertions:
-      - type: quality
-        criteria: "Output must include specific vulnerability types (SQL injection, XSS, etc.)"
-        evaluator: llm    # Use lightweight LLM to evaluate
-
-  - name: "budget-limit"
-    intent: "Analyze entire project"
-    budget: 500           # Intentionally low budget
-    assertions:
-      - type: reasoning
-        exit_code: 2      # Expect budget_exceeded exit
+  - name: not-ready-yet
+    intent: "Review the whole project"
+    agent:
+      provider: deepseek
+      model: deepseek-flash
+    skip: true
 ```
+
+| Field | Description |
+|-------|-------------|
+| `version` | Must be `"1.0"` |
+| `name` | Name of the case |
+| `intent` | Task for the agent (required) |
+| `agent` | `name` or `provider` is required; also `model`, `skills`, `context_budget` |
+| `timeout` | Time limit in milliseconds (default 60000). The process is stopped when it is reached |
+| `skip` | `true` leaves the case out |
+| `assert` | What to check |
+
+Unknown fields are reported as errors, so typing mistakes do not go unnoticed. A case without `assert` passes when the process exits with 0.
 
 ---
 
 ## Assertion Types
 
-### Reasoning Assertions
+### Output Assertions
 
-Verify LLM output content:
-
-```yaml
-- type: reasoning
-  contains: ["security", "vulnerability"]     # Must contain ALL
-  not_contains: ["error", "failed"]           # Must not contain ANY
-  exit_code: 0                                 # Expected exit code
-  max_tokens: 5000                             # Token budget limit
-```
+`contains` and `not_contains` are lists of texts. All of the first must appear in the answer, and none of the second.
 
 ### Syscall Assertions
 
-Verify the agent executed (or did not execute) specific syscall sequences:
-
-```yaml
-- type: syscall
-  sequence:                    # Ordered sequence (subset match)
-    - syscall: Open
-      path_contains: "/dev/fs"
-    - syscall: Write
-      fd: 3
-  must_not_contain:            # These syscalls must NOT appear
-    - syscall: Open
-      path_contains: "/dev/shell"   # Agent shouldn't use shell
-```
+`includes` and `excludes` are lists of syscall names as shown by [`rnix strace`](/guide/debugging). The order is not checked.
 
 ### Quality Assertions
 
-Use a lightweight LLM to evaluate output quality against natural language criteria:
-
-```yaml
-- type: quality
-  criteria: "Output must include at least 3 specific, actionable recommendations"
-  evaluator: llm               # haiku evaluates the output
-  # OR
-  evaluator: pattern           # Regex/keyword matching
-  pattern: "\\d+\\. .*"       # Must contain numbered items
-```
+`criteria` describes in plain words what a good answer looks like. A separate process on the default provider judges the first 4000 characters of the answer. This costs tokens and depends on the judging model, so use it only where text checks are not enough.
 
 ---
 
 ## Running Tests
 
 ```bash
-# Run all tests in a file
+# Run all tests in a file or directory
 rnix agtest tests/code-review.yaml
+rnix agtest tests/
 
-# Run specific test case
-rnix agtest tests/code-review.yaml --case basic-analysis
+# Only check the files, run nothing
+rnix agtest tests/ --dry-run
 
-# JSON output for CI integration
-rnix agtest tests/code-review.yaml --json
+# Longer default time limit (milliseconds)
+rnix agtest tests/ --timeout 120000
 
-# Verbose output (show full LLM responses)
-rnix agtest tests/code-review.yaml --verbose
+# JSON output for CI
+rnix agtest tests/ --json
 ```
+
+The daemon must be running, except with `--dry-run`. Cases run one after another. For a directory, all `.yaml` and `.yml` files directly in it are used.
+
+```
+[agtest] running 3 test case(s)...
+
+  ✗ finds-hardcoded-secret (8.1s)
+    output: output does not contain "auth.go"
+      expected: auth.go
+      actual: ...
+  ✓ gives-actionable-advice (12.3s)
+  - not-ready-yet (skipped)
+
+[agtest] 3 total, 1 passed, 1 failed, 1 skipped, 0 errors (20.4s)
+```
+
+The exit code is 1 if any case failed or could not be run.
 
 ### JSON Report
 
+Shortened to one case:
+
 ```json
 {
-  "ok": true,
+  "ok": false,
   "data": {
-    "suite": "Code review test suite",
+    "total": 3,
+    "passed": 1,
+    "failed": 1,
+    "skipped": 1,
+    "errors": 0,
+    "duration_ms": 20400,
     "cases": [
-      {"name": "basic-analysis", "status": "passed", "elapsed_ms": 2300, "tokens": 1234},
-      {"name": "security-focus", "status": "passed", "elapsed_ms": 3100, "tokens": 1567},
-      {"name": "budget-limit", "status": "failed", "elapsed_ms": 4500, "tokens": 2100,
-       "failure": "Assertion failed: output must contain 'recommendations'"}
-    ],
-    "summary": {"passed": 2, "failed": 1, "skipped": 0}
+      {
+        "name": "finds-hardcoded-secret",
+        "status": "failed",
+        "duration_ms": 8100,
+        "assertions": [
+          {
+            "type": "output",
+            "passed": false,
+            "message": "output does not contain \"auth.go\"",
+            "expected": "auth.go",
+            "actual": "..."
+          }
+        ]
+      }
+    ]
   }
 }
 ```
@@ -146,7 +155,7 @@ rnix agtest tests/code-review.yaml --verbose
 
 ## Agent Behavior Regression (agtest) {#agent-behavior-regression-agtest}
 
-_Added in 0.11.0._ Beyond ad-hoc suites, Rnix ships a two-tier regression framework whose goal is a closed feedback loop: **every time an agent misbehaves, the test suite grows**. The two tiers trade determinism against fidelity.
+Beyond ad-hoc suites, Rnix ships a two-tier regression framework whose goal is a closed feedback loop: **every time an agent misbehaves, the test suite grows**. The two tiers trade determinism against fidelity.
 
 ### Tier1 — offline replay gate (`make agtest`)
 
@@ -173,7 +182,7 @@ make agtest-live   # Tier2, your ambient daemon + real providers.yaml / API key
 The core of the closed loop: turn a production failure into a permanent regression case with `rnix agtest import`.
 
 ```
-1. rnix ps -a --uuid          Find the UUID (or ~xxxxxx short id) of the offending process
+1. rnix ps -a --uuid          Find the UUID (or the short id, …xxxxxx) of the offending process
 2. rnix agtest import <uuid>  Generate case skeleton + response script into tests/agtest/imported/
 3. Human review              Fill in real assert:, check the warning comments
 4. Move into tests/agtest/tier1/   Rename to the next NN-slug (case + scripts/)
@@ -190,4 +199,4 @@ See [CLI Reference › rnix agtest](/reference/cli#rnix-agtest) for the full fla
 
 - [Debugging](/guide/debugging) — Interactive debugging with gdb
 - [Agents & Skills](/guide/agents-and-skills) — Agent configuration
-- [Configuration](/guide/configuration) — Test configuration options
+- [Configuration](/guide/configuration) — Providers and global settings

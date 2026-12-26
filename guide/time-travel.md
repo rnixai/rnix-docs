@@ -1,132 +1,121 @@
 # Time-Travel Debugging
 
-Record complete agent execution traces and replay them with full navigation, context diff, and fork-continue for "what-if" exploration.
+Record what an agent does, step through the recording forward and backward, and continue from any point in a new process.
 
 ---
 
 ## Overview
 
-Time-travel debugging captures every syscall, LLM call, context change, and tool result during execution. You can then replay, rewind, and branch from any point in history.
+- **Record** — save the syscalls, LLM responses, and state changes of a running process
+- **Replay** — move through the events in both directions. Nothing is executed again and no tokens are used
+- **Fork** — continue from an earlier step in a new process, with an extra instruction if you like
 
-```
-Record → Persist → Replay → Inspect → Fork → Re-execute
-```
+Even without a recording, you can step through the reasoning steps of a process: Rnix saves these for every process.
 
 ---
 
 ## Recording
 
-Enable recording for a running process:
-
 ```bash
-# Start recording
-rnix record <pid>
+$ rnix record start 1
+Recording started for PID 1 (record-id: 1-1709856000)
 
-# Or record from spawn
-rnix -i "Analyze code" --record
+$ rnix record stop 1
+Recording stopped for PID 1 (42 events captured)
+
+$ rnix record list
 ```
 
-**What is captured:**
-- Every SyscallEvent (entry + exit with args, result, duration)
-- Full LLM request/response pairs
-- Context snapshots at each reasoning step
-- Tool execution inputs and outputs
+A recording also ends when the process does. You can start and stop one with `R` in the [dashboard](/guide/dashboard) or with `record start` and `record stop` in [gdb](/guide/debugging), too.
 
-**Storage format:** JSON Lines, persisted to `$PROJECT/.rnix/records/<pid>-<timestamp>/`
+`rnix record list` shows the recordings and, under **Step Sessions**, the processes whose reasoning steps can be replayed.
+
+### Storage
+
+Recordings are stored in the data directory (`~/.local/share/rnix` by default):
 
 ```
-.rnix/records/1-20260314T120000/
-├── events.jsonl       # Complete syscall event stream
-├── contexts/          # Context snapshots per step
-│   ├── step-001.json
-│   ├── step-002.json
-│   └── ...
-└── metadata.json      # Recording metadata (PID, intent, agent, duration)
+records/<record-id>/
+├── metadata.json    # process, intent, times, number of events, status
+└── events.jsonl     # the recorded events, one per line
 ```
+
+A recording contains the arguments, results, and duration of syscalls, but only the model and token count of LLM responses. To see complete requests and responses, use [`rnix strace <pid> --raw`](/guide/debugging#raw-llm-io).
 
 ---
 
 ## Replay
 
-Replay a recorded execution with full navigation:
-
-```bash
-$ rnix replay <record-id>
-[replay] loading record 1-20260314T120000 (8 steps, 12.3s, 3,456 tokens)
-[replay] use 'next'/'prev'/'goto N' to navigate, 'quit' to exit
-
-(replay) next
-[step 1] Open("/dev/llm/claude") → FD(3)    1ms
-
-(replay) next
-[step 2] Write(FD(3), 1234 bytes) → ok    5200ms  ← LLM call
-
-(replay) goto 7
-[step 7] Close(FD(4)) → ok    0µs
 ```
+$ rnix replay 1-1709856000
+[replay] Loading record 1-1709856000...
+[replay] PID: 1 | Intent: "Analyze code quality" | Events: 42 | Status: completed
+[replay] Duration: 12s
+[replay] Type 'help' for commands, 'quit' to exit
 
-**Navigation commands:**
+replay> next
+[#001 +0.0s] syscall: Open("/dev/llm/claude") → 3 (1ms)
+[1/42]
+```
 
 | Command | Description |
 |---------|-------------|
-| `next` / `n` | Forward one event |
-| `prev` / `p` | Backward one event |
-| `goto <N>` | Jump to event N |
-| `step-next` | Forward one reasoning step |
-| `step-prev` | Backward one reasoning step |
+| `next` / `n` | One event forward |
+| `prev` / `p` | One event back |
+| `goto <seq>` | Jump to an event |
+| `list` / `l` | Show the events around the current position |
+| `info` / `i` | Summary of the recording |
+| `fork` | Continue from here in a new process |
+| `quit` / `q` | Exit |
 
----
+Replay does not need the daemon. `--verbose` shows all arguments and `--json` prints JSON. A process that is still being recorded cannot be replayed yet. For playback in the dashboard, use `rnix dashboard --load <record-id>`.
 
-## Context Diff
+### Replaying Reasoning Steps
 
-Compare context snapshots between any two points:
+Pass a process UUID, or its beginning, instead of a record ID to step through the reasoning steps:
 
+```bash
+rnix replay <uuid>
 ```
-(replay) diff 2 7
-═══ Context Diff: step 2 → step 7 ══════════════
-Messages:
-  + [assistant] "I'll analyze the main.go file..."  (step 3)
-  + [tool:4]    "package main\nimport (..."          (step 5)
-  + [assistant] "The code has 3 issues: ..."         (step 7)
-Tokens: 1,200 → 3,456 (+2,256)
-═════════════════════════════════════════════════
-```
+
+The commands are the same. Each stop shows one step with its action, tool, tokens, and duration.
 
 ---
 
 ## Fork-Continue
 
-Branch from any historical point with modified context, then re-execute with real LLM calls:
+`fork` starts a new process that continues after the last step that was finished at the current position. The original process is not changed. The daemon must be running.
 
 ```
-(replay) goto 3
-[step 3] at reasoning step 2, after initial LLM response
-
-(replay) fork
-[fork] creating branch from step 3...
-[fork] spawning PID 12 with context snapshot from step 3
-
-# Now modify context before re-executing
-(fork) set context.system_prompt "Focus only on security vulnerabilities"
-(fork) continue
-[fork/PID 12] reasoning step 3...
-[fork/PID 12] reasoning step 4...
-[fork/PID 12] completed — different result based on modified context
+replay> goto 30
+...
+replay> fork
+[fork] Original: PID 1 (UUID ...)
+[fork] Intent: "Analyze code quality"
+[fork] Continues after step 5
+...
+fork> append Focus on error handling this time
+fork> continue
+[fork] New process: PID 12 (UUID ...), continuing from step 5
+[fork] Use 'rnix ps' to check status, 'rnix strace 12' to trace.
 ```
 
-Fork-continue answers the question: **"What if the agent had received different instructions at that point?"**
+| Command | Description |
+|---------|-------------|
+| `append <msg>` | Add a user message for the new process |
+| `show` | Show what will be forked |
+| `continue` / `go` | Start the new process |
+| `cancel` | Return to replay |
+
+Without a replay session, `rnix resume --fork <uuid> --from-step <n>` does the same. See [Process Resume](/guide/process-resume#truncated-fork).
 
 ---
 
 ## Use Cases
 
-| Scenario | Approach |
-|----------|----------|
-| "Why did the agent choose tool X?" | Replay to that step, inspect context |
-| "The agent's output was wrong" | Record → replay → diff context → find where it went wrong |
-| "Would different instructions fix it?" | Fork from the divergence point, modify prompt, re-execute |
-| "Compare two execution strategies" | Fork from same point with different modifications |
-| Post-mortem analysis | Load recording offline, navigate freely |
+- **Find where a run went wrong** — go to the last event and step back with `prev` to the first wrong decision.
+- **Try another direction** — fork before that decision, append a hint, and compare the two results.
+- **Save tokens** — repeat only the end of a long run instead of starting over.
 
 ---
 
@@ -134,4 +123,4 @@ Fork-continue answers the question: **"What if the agent had received different 
 
 - [Debugging (strace & gdb)](/guide/debugging) — Real-time debugging
 - [Distributed Tracing](/guide/distributed-tracing) — Cross-process trace analysis
-- [Visual Dashboard](/guide/dashboard) — Graphical timeline view
+- [Visual Dashboard](/guide/dashboard) — Playback of recordings

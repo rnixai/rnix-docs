@@ -1,39 +1,39 @@
 # 网络搜索与抓取
 
-`/dev/web` 设备通过两个 VFS 工具——`WebSearch` 和 `WebFetch`——为智能体提供网络搜索和页面抓取能力。
+`/dev/web` 设备为智能体提供两个工具：`WebSearch` 搜索网络，`WebFetch` 读取页面。
 
 ---
 
 ## 概览
 
 ```
-Agent Process
+Agent 进程
     │
-    │  Open("/dev/web")
     ▼
-VFS DeviceRegistry → /dev/web
-    │
-    ├── WebSearch(query, domains?, max_results?) → Tavily / Exa / SearXNG
+/dev/web
+    ├── WebSearch(query, allowed_domains?, blocked_domains?, max_results?) → Tavily / Exa / SearXNG
     └── WebFetch(url, prompt?) → Markdown
 ```
 
-智能体通过标准 VFS 操作访问网络能力。设备在 daemon 启动时自动检测可用的后端。
+`WebFetch` 无需配置即可使用，`WebSearch` 需要一个搜索后端。
+
+这两个工具按需加载：智能体先看到名称，首次使用前通过 `ToolSearch` 加载完整定义。CLI 提供商（`claude-cli`、`codex-cli` 等）使用各自 CLI 的网络工具。
 
 ---
 
 ## 快速开始
 
-设置一个环境变量，daemon 即可自动检测后端：
+设置一个环境变量，Rnix 就会选用对应的后端：
 
 | 后端 | 环境变量 | 备注 |
 |------|---------|------|
 | **Tavily** | `TAVILY_API_KEY` | 免费套餐见 [tavily.com](https://tavily.com) |
-| **Exa** | `EXA_API_KEY` | 付费；研究级质量 |
+| **Exa** | `EXA_API_KEY` | 在 [exa.ai](https://exa.ai) 获取 key |
 | **SearXNG** | `RNIX_SEARCH_URL` | 自托管，例如 `http://localhost:8888` |
 
-**自动检测优先级**（多个同时设置时）：`TAVILY_API_KEY > EXA_API_KEY > RNIX_SEARCH_URL`
+同时设置多个时的**优先级**：`TAVILY_API_KEY > EXA_API_KEY > RNIX_SEARCH_URL`
 
-查看 daemon 日志确认：
+变量可以写在项目的 `.env` 文件中，也可以在 daemon 的环境中。后端在项目首次搜索时选定，之后不再改变，因此修改后要运行 `rnix daemon stop`。daemon 日志会显示选用结果：
 
 ```
 [web] search backend auto-detected: tavily
@@ -43,7 +43,7 @@ VFS DeviceRegistry → /dev/web
 
 ## 显式配置：`web-search.yaml`
 
-多后端设置或需要精细控制时，在以下位置之一创建 YAML 配置：
+要在多个后端中选择或设置选项时，创建以下文件之一：
 
 1. `<project>/.rnix/web-search.yaml`（项目级，优先）
 2. `~/.config/rnix/web-search.yaml`（全局）
@@ -68,7 +68,10 @@ backends:
     base_url: http://localhost:8888
 ```
 
-项目级文件完全覆盖全局文件（不合并）。API key 从项目 `.env` 文件中解析，失败时回退到宿主机环境变量——绝对不要在 YAML 中直接存储 key。
+- 项目文件取代全局文件，两者不合并。
+- 不要把 key 写进文件。`api_key_env` 指定变量名，先从项目的 `.env` 文件查找，再查 daemon 的环境。
+- 所有搜索都使用 `default_backend`。它不可用时（例如缺少 key），使用按名称排序的第一个可用后端。
+- 文件有错误时，daemon 记录警告并回退到环境变量。
 
 ---
 
@@ -76,37 +79,54 @@ backends:
 
 ### Tavily
 
-- **搜索深度**：`basic`（更快）或 `advanced`（更全面）
-- **域名过滤**：服务端 `include_domains` / `exclude_domains`
-- **免费套餐**：速率受限；生产环境建议升级
+- **搜索深度**：`basic` 或 `advanced`
+- **域名过滤**：由 Tavily 执行
 
 ### Exa
 
-- **质量**：研究级，技术查询相关性更高
-- **域名过滤**：服务端 `includeDomains` / `excludeDomains`（驼峰命名）
-- **定价**：仅付费，无免费套餐
+- **域名过滤**：由 Exa 执行
 
 ### SearXNG
 
-- **隐私**：自托管，不依赖第三方 API
-- **域名过滤**：查询中使用 `site:` 操作符 + 客户端对 blocked domains 的过滤
-- **部署**：需要运行 SearXNG 实例
+- **隐私**：自托管，不需要第三方 API key
+- **域名过滤**：`allowed_domains` 转成查询中的 `site:` 操作符；`blocked_domains` 的结果在返回后剔除，要求主机名完全一致，不包括子域名
 
 ---
 
 ## 域名过滤
 
-`WebSearch` 工具都接受 `allowed_domains` 和 `blocked_domains` 数组。智能体可以使用它们来限定搜索范围：
+`WebSearch` 接受 `allowed_domains` 和 `blocked_domains`，以及 1 到 20 的 `max_results`（默认 5）：
 
-```
-Tool call: WebSearch({
-  query: "Go 并发模式",
-  allowed_domains: ["go.dev", "github.com/golang"],
-  blocked_domains: ["medium.com"]
-})
+```json
+{
+  "query": "Go concurrency patterns",
+  "allowed_domains": ["go.dev", "pkg.go.dev"],
+  "max_results": 10
+}
 ```
 
-过滤行为因后端而异——见上文[后端行为](#后端行为)。
+---
+
+## 抓取页面
+
+`WebFetch` 下载页面并以 Markdown 返回。
+
+- `http://` 地址会先尝试 HTTPS。
+- 页面重定向到其他域名时，只报告该重定向而不跟随，智能体可以再抓取新地址。
+- 每次抓取最长 30 秒。结果缓存 15 分钟，过长的页面在 100,000 字符处截断。
+- 带 `prompt` 时，由默认提供商的默认模型从页面中提取所需信息。默认提供商是 CLI 提供商时，直接返回页面内容。
+- 遵从 daemon 环境中的 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY`，搜索也一样。
+
+### 本机与内网地址
+
+`WebFetch` 拒绝连接本机和内网（错误码 `PERMISSION`），经重定向或经域名解析到这类地址也一样。如果智能体需要读取你自己网络中的页面，在全局 `~/.config/rnix/config.yaml` 中放行并重启 daemon：
+
+```yaml
+web:
+  allow_private_network: true
+```
+
+`169.254.169.254` 这类链路本地地址始终拒绝。项目无法修改该设置。使用本机地址的 SearXNG 后端不需要它。
 
 ---
 
@@ -114,47 +134,44 @@ Tool call: WebSearch({
 
 | 症状 | 修复方法 |
 |------|---------|
-| `WebSearch backend not configured...` | 设置三个环境变量之一，或编写 `web-search.yaml` |
-| `tavily: HTTP 401` / `exa: HTTP 401` | API key 无效或已撤销——验证环境变量的值 |
-| `tavily: HTTP 429` | 免费套餐速率限制——等待或升级 |
-| `[web] backend X skipped: missing API key` | YAML 列出了后端 X 但其 `api_key_env` 解析为空 |
+| `web_search backend not configured` | 设置三个环境变量之一，或编写 `web-search.yaml` |
+| `tavily: HTTP 401` / `exa: HTTP 401` | API key 无效或已撤销 |
+| `tavily: HTTP 429` | 达到速率限制——等待或升级 |
+| daemon 日志中的 `[web] backend X skipped: missing API key (set …)` | `web-search.yaml` 列出了后端 X，但其 `api_key_env` 指定的变量未设置 |
+| `WebFetch` 以 `PERMISSION` 失败 | 地址是本机或内网地址（见上文），或站点返回了 401、402、403 |
 
-错误以 `DriverError` 的形式暴露给智能体——LLM 可以选择重试、切换策略或给出配置提示。不存在静默失败路径。
+错误作为工具调用的结果返回给智能体，由它决定重试或换一种方式。
 
 ---
 
 ## 在 Skill 中使用网络工具
 
-在 Skill 的 `allowed-tools` 中添加 `/dev/web` 以启用网络访问：
+在 Skill 的 `allowed-tools` 中列出工具：
 
 ```yaml
 ---
 name: web-research
 description: "搜索网络获取技术信息"
-allowed-tools: /dev/web /dev/fs
+allowed-tools: WebSearch WebFetch Read
 ---
 ```
 
-拥有此 Skill 的智能体便可在推理过程中调用 `WebSearch` 和 `WebFetch`。
+`/dev/web` 代表这两个网络工具。如果智能体的 Skill 都没有声明任何工具，它同样可以使用它们。
 
 ---
 
 ## 追踪网络操作
 
 ```bash
-$ rnix strace 1
-[  3.421s] Open("/dev/web") → FD(5)
-[  3.423s] Write(FD(5), {"tool":"WebSearch","query":"Go generics tutorial"}) → ok  1200ms
-[  4.623s] Read(FD(5), 65536) → [{"title":"...","url":"...","snippet":"..."}]  1ms
-[  4.625s] Write(FD(5), {"tool":"WebFetch","url":"https://go.dev/doc/tutorial/generics"}) → ok  800ms
-[  5.425s] Read(FD(5), 65536) → "# Tutorial: Getting started with generics..."  2ms
-[  5.428s] Close(FD(5)) → ok
+rnix strace <pid>
 ```
+
+每次调用网络工具都会显示为对 `/dev/web` 的操作，附带耗时和错误。
 
 ---
 
 ## 相关文档
 
-- [配置](/zh/guide/configuration) — `web-search.yaml` 详情
+- [配置](/zh/guide/configuration) — 所有配置文件
 - [核心概念](/zh/guide/concepts) — VFS 设备模型
 - [LLM 提供商](/zh/guide/llm-providers) — 提供商配置

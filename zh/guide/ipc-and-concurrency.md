@@ -1,99 +1,75 @@
 # IPC 与并发
 
-Rnix 提供 Unix 风格的进程间通信（IPC）和三级并发模型，用于多智能体协作。
+Rnix 的智能体以进程的形式协作：父进程创建子进程，一个进程的输出通过管道传给下一个，信号用来控制运行中的进程。智能体之间没有直接发消息的功能，进程之间也不共享内存。
 
 ---
 
-## 消息传递 — Send / Recv
+## 子进程
 
-智能体可以通过 PID 向其他进程发送类型化消息：
+并发的单位是**进程**。每个进程独立运行，有自己的 PID、对话上下文和 FD 表。
 
-```go
-// 向 PID 2 发送消息
-kern.Send(senderPID, targetPID, data)
+智能体通过 `Agent` 工具启动子进程。子进程的结果作为工具结果返回给父进程，由父进程决定如何使用。最多可嵌套 4 层，且子进程的工具权限不会超过父进程。
 
-// 阻塞接收下一条消息
-msg, err := kern.Recv(pid)
-```
-
-消息通过带缓冲的 channel 按进程排队。`Recv` 阻塞直到收到消息或队列关闭（进程退出时）。
+要运行多个有依赖关系的智能体，请使用 [Compose](/zh/guide/compose)。要让 LLM 把目标拆成子任务，请使用[意图系统](/zh/guide/intent-system)。
 
 ---
 
 ## 管道
 
-将一个智能体的输出直接连接到另一个智能体的输入：
-
-```go
-writeFD, readFD, err := kern.Pipe(writerPID, readerPID)
-```
-
-在 AgentShell 中，管道语法更加简洁：
+在 AgentShell 中，`|` 把一个智能体的结果传给下一个：
 
 ```bash
 spawn "Analyze code" --agent=analyst | spawn "Generate docs"
 ```
 
-`|` 运算符创建一个管道，第一个智能体的输出成为第二个智能体的 `[PIPE_INPUT]` 上下文。
+第二个智能体在第一个结束后启动，第一个的结果会放在它的意图之前：
 
----
+```
+[PIPE_INPUT]
+<第一个智能体的结果>
+[/PIPE_INPUT]
 
-## 进程组
-
-将多个进程分组以进行批量操作：
-
-```go
-kern.JoinGroup(pid, groupID)      // 加入组
-kern.LeaveGroup(pid, groupID)     // 离开组
-pids, _ := kern.GetProcGroup(gid) // 列出成员
-kern.SignalGroup(groupID, signal)  // 向所有成员广播信号
+Generate docs
 ```
 
-进程组被 Compose 编排用于批量控制——例如通过一次 `SignalGroup` 调用终止工作流中的所有智能体。
+完整语法见 [AgentShell](/zh/guide/agentshell)。
 
 ---
 
 ## 信号系统
 
-五种信号，支持可配置的处理方式：
+Rnix 有五种信号：
 
-| 信号 | 值 | 可阻塞 | 自定义处理器 | 默认行为 |
-|------|-----|--------|-------------|---------|
-| `SIGTERM` | 1 | 是 | 是 | 取消 context |
-| `SIGKILL` | 2 | 否 | 否 | 强制取消 |
-| `SIGINT` | 3 | 是 | 是 | 取消 context |
-| `SIGPAUSE` | 4 | 是 | 是 | 暂停推理循环 |
-| `SIGRESUME` | 5 | 是 | 是 | 恢复推理循环 |
+| 信号 | 值 | 效果 |
+|------|-----|------|
+| `SIGTERM` | 1 | 停止进程；10 秒后仍未退出则强制终止 |
+| `SIGKILL` | 2 | 立即停止进程 |
+| `SIGINT` | 3 | 中断进程 |
+| `SIGPAUSE` | 4 | 挂起进程及其运行中的后代 |
+| `SIGRESUME` | 5 | 继续进程及其已挂起的后代 |
 
-```go
-// 发送信号
-kern.Signal(pid, types.SIGPAUSE)
+`rnix kill <pid>` 发送的是 `SIGTERM`。
 
-// 阻塞/解除阻塞信号
-kern.SigBlock(pid, types.SIGTERM)
-kern.SigUnblock(pid, types.SIGTERM)  // 投递待处理的信号
-```
+### 暂停与恢复
 
-**SIGPAUSE/SIGRESUME**：推理循环在每步开始时调用 `WaitIfPaused()`。暂停后，智能体阻塞直到收到 SIGRESUME。`pausedAt` 时间戳被记录，Dashboard 将 elapsed 计时器冻结在 `PausedAt - CreatedAt`。心跳监控器跳过暂停的进程，避免误判为卡死。
+暂停会取消正在进行的 LLM 请求，保存检查点，并把进程转为 Suspended 状态。恢复后从最后完成步骤之后继续。
 
-信号投递使用 `resolveSignalDisposition` 在单次锁持有内原子性地确定分发路径（阻塞 → 待处理 / 自定义处理器 / 默认），防止 TOCTOU 竞态。
+| 操作 | 方式 |
+|------|------|
+| 暂停进程及其后代 | Dashboard 的 `p` 键，或 IPC 方法 `pause_subtree` |
+| 恢复进程及其后代 | Dashboard 的 `r` 键，或 IPC 方法 `resume_subtree` |
+| 挂起单个进程 | `rnix suspend <pid>` |
+| 按 UUID 恢复 | `rnix resume <uuid>` |
 
-### SignalTree
+挂起时间不计入耗时，挂起的进程也不会被检查是否卡死。详见[进程恢复](/zh/guide/process-resume)。
 
-`SignalTree(pid, signal)` 递归地向目标进程及其所有存活后代发送信号，跳过 zombie/dead 进程。返回受影响的进程数。
-
-```go
-affected, err := kern.SignalTree(pid, types.SIGPAUSE)  // 暂停整个子树
-affected, err := kern.SignalTree(pid, types.SIGRESUME)  // 恢复整个子树
-```
-
-Dashboard 的 `p` 键使用此功能实现树级暂停/恢复切换。IPC 方法 `signal_tree` 将此能力暴露为可供客户端调用的操作。
+IPC 方法 `signal_tree` 向进程及其所有后代发送任意信号，并返回受影响的进程数。
 
 ---
 
 ## 同步等待
 
-`rnix wait <pid>` 会阻塞至进程到达终止状态，随后传播其退出码，为外部工具提供一个 Unix `waitpid` 风格的 join 点，可等待**任意**进程——不限于它自己 spawn 的进程。已结束的进程会立即从历史中返回。`--timeout` 为等待设定上限（超时则以退出码 124 退出），`--json` 输出机器可读结果。
+`rnix wait <pid>` 会阻塞至进程到达终止状态，随后传播其退出码，为外部工具提供一个 Unix `waitpid` 风格的 join 点，可等待**任意**进程——不限于它自己 spawn 的进程。已结束的进程会立即从历史中返回。`--timeout` 为等待设定上限（超时则以退出码 124 退出，进程继续运行），`--json` 输出机器可读结果。挂起的进程不算结束，等待会持续到它恢复并结束为止。
 
 完整标志与输出格式见 [CLI 参考](/zh/reference/cli)。
 
@@ -105,53 +81,9 @@ Dashboard 的 `p` 键使用此功能实现树级暂停/恢复切换。IPC 方法
 
 ---
 
-## 三级并发模型
-
-| 级别 | 原语 | 调度方式 | 隔离性 | 使用场景 |
-|------|------|---------|--------|---------|
-| **Process** | `Spawn` | 抢占式（独立 goroutine + context） | 独立 PID、CtxID、FD 表 | 独立任务 |
-| **Thread** | `SpawnThread` | 抢占式（独立 goroutine，共享父 context） | 共享父进程上下文 | 并行子任务 |
-| **Coroutine** | `SpawnCoroutine` | 协作式（yield/resume） | 共享父进程上下文 | 流式处理、状态机 |
-
-### Thread
-
-Thread 共享父进程的上下文，但在自己的 goroutine 中运行：
-
-```go
-tid, err := proc.SpawnThread("Analyze security", func(t *Thread) {
-    // 并行运行，共享父进程的 CtxID
-    // 父进程 Kill 会取消子线程的 context
-})
-```
-
-- 通过 `context.WithCancel(parentCtx)` 派生 context——父进程 Kill 级联传播
-- 每个 Thread 有自己的 TID、状态和 Done channel
-- `ClearThreads()` 在回收时取消所有 Thread 并等待完成
-
-### Coroutine
-
-Coroutine 使用协作式调度，通过显式的 yield/resume 切换：
-
-```go
-coid, err := proc.SpawnCoroutine("Stream processor", func(co *Coroutine) {
-    for item := range items {
-        result := process(item)
-        co.Yield(result)  // yield 值并挂起
-    }
-})
-
-// 恢复并获取 yield 的值
-value, err := proc.ResumeCoroutine(coid)
-```
-
-- 使用 channel 对（`yieldCh`/`resumeCh`）传递值
-- ClearCoroutines 处理两种阻塞状态（排空 yieldCh，关闭 resumeCh）
-
----
-
 ## 相关文档
 
 - [核心概念](/zh/guide/concepts) — 进程模型与 VFS 基础
 - [Compose 编排](/zh/guide/compose) — 多智能体 DAG 工作流
 - [架构](/zh/guide/architecture) — 内核内部与进程模型
-- [参考手册](/zh/reference/) — 完整的 IPC syscall 签名
+- [IPC 参考](/zh/reference/ipc) — 协议方法与消息格式

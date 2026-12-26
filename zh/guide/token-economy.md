@@ -96,7 +96,7 @@ agents:
 
 ## 智能体声誉
 
-每次 SLA 检查都会记入智能体的记录。没有写 `sla` 的运行不记录。
+每个指定了智能体的进程结束时都会记录，退出码为 0 算成功。写了 `sla` 的 Compose 节点会再记一条，内容是有没有达标。
 
 ```bash
 $ rnix reputation code-analyst
@@ -115,7 +115,7 @@ $ rnix reputation            # 所有智能体，分数高的在前
 
 | 组成 | 权重 | 含义 |
 |------|------|------|
-| 成功率 | 70% | 达到 SLA 的比例 |
+| 成功率 | 70% | 成功记录所占的比例 |
 | token 用量稳定 | 30% | 平均用量与最贵一次的比值 |
 
 没有记录的智能体是 0.5 分。趋势是最近五次与全部记录的比较。
@@ -164,7 +164,7 @@ SKILLS                    SUCCESS  AVG TOKENS  EXECUTIONS   VS SOLO  TOKEN GAIN 
 code-analysis,security-scan  92.0%       2,100          25    +14.0%      +12.5%  recommended
 ```
 
-Rnix 记录各种技能组合的表现，数据来自写了 `sla` 的 Compose 节点和默认智能体。`VS SOLO` 和 `TOKEN GAIN` 是组合与单独使用这些技能的比较。组合的成功率高出 10 个百分点以上时，会标为推荐。
+带技能的进程结束时，Rnix 会记录这组技能的表现。`VS SOLO` 和 `TOKEN GAIN` 是组合与单独使用这些技能的比较。组合的成功率高出 10 个百分点以上时，会标为推荐。
 
 ### 对默认智能体的影响
 

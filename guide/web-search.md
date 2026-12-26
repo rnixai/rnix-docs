@@ -1,6 +1,6 @@
 # Web Search & Fetch
 
-The `/dev/web` device provides web search and page fetch capabilities to agents through two VFS tools: `WebSearch` and `WebFetch`.
+The `/dev/web` device gives agents two tools: `WebSearch` searches the web and `WebFetch` reads a page.
 
 ---
 
@@ -9,31 +9,31 @@ The `/dev/web` device provides web search and page fetch capabilities to agents 
 ```
 Agent Process
     │
-    │  Open("/dev/web")
     ▼
-VFS DeviceRegistry → /dev/web
-    │
-    ├── WebSearch(query, domains?, max_results?) → Tavily / Exa / SearXNG
+/dev/web
+    ├── WebSearch(query, allowed_domains?, blocked_domains?, max_results?) → Tavily / Exa / SearXNG
     └── WebFetch(url, prompt?) → Markdown
 ```
 
-Agents access web capabilities through standard VFS operations. The device auto-detects available backends on daemon startup.
+`WebFetch` works without configuration. `WebSearch` needs a search backend.
+
+Both tools are loaded on demand: the agent sees their names and loads the full definition with `ToolSearch` before the first use. CLI providers (`claude-cli`, `codex-cli`, …) use the web tools of their own CLI instead.
 
 ---
 
 ## Quick Start
 
-Set one environment variable and the daemon auto-detects the backend:
+Set one environment variable, and Rnix picks the backend:
 
 | Backend | Env Var | Notes |
 |---------|---------|-------|
 | **Tavily** | `TAVILY_API_KEY` | Free tier at [tavily.com](https://tavily.com) |
-| **Exa** | `EXA_API_KEY` | Paid; research-grade quality |
+| **Exa** | `EXA_API_KEY` | Key from [exa.ai](https://exa.ai) |
 | **SearXNG** | `RNIX_SEARCH_URL` | Self-hosted, e.g. `http://localhost:8888` |
 
-**Auto-detection priority** (when multiple are set): `TAVILY_API_KEY > EXA_API_KEY > RNIX_SEARCH_URL`
+**Priority** when several are set: `TAVILY_API_KEY > EXA_API_KEY > RNIX_SEARCH_URL`
 
-Check daemon logs for confirmation:
+The variables can be in the project's `.env` file or in the environment of the daemon. The backend is chosen when a project first searches and then kept, so run `rnix daemon stop` after a change. The daemon log shows the choice:
 
 ```
 [web] search backend auto-detected: tavily
@@ -43,7 +43,7 @@ Check daemon logs for confirmation:
 
 ## Explicit Configuration: `web-search.yaml`
 
-For multi-backend setups or fine-grained control, create a YAML config at one of:
+To choose among several backends or set their options, create one of:
 
 1. `<project>/.rnix/web-search.yaml` (project, takes priority)
 2. `~/.config/rnix/web-search.yaml` (global)
@@ -68,7 +68,10 @@ backends:
     base_url: http://localhost:8888
 ```
 
-The project file fully overrides the global file (no merging). API keys are resolved from project `.env` files before falling back to the host environment — never store keys in the YAML itself.
+- The project file replaces the global file; the two are not merged.
+- Never put keys into the file. `api_key_env` names the variable, which is looked up in the project's `.env` files first and then in the environment of the daemon.
+- All searches use `default_backend`. If it cannot be used, for example because its key is missing, the first usable backend in alphabetical order is used.
+- If the file has an error, the daemon logs a warning and falls back to the environment variables.
 
 ---
 
@@ -76,37 +79,54 @@ The project file fully overrides the global file (no merging). API keys are reso
 
 ### Tavily
 
-- **Search depth**: `basic` (faster) or `advanced` (more comprehensive)
-- **Domain filters**: Server-side `include_domains` / `exclude_domains`
-- **Free tier**: Rate-limited; upgrade for production use
+- **Search depth**: `basic` or `advanced`
+- **Domain filters**: applied by Tavily
 
 ### Exa
 
-- **Quality**: Research-grade, higher relevance for technical queries
-- **Domain filters**: Server-side `includeDomains` / `excludeDomains` (camelCase)
-- **Pricing**: Paid only, no free tier
+- **Domain filters**: applied by Exa
 
 ### SearXNG
 
-- **Privacy**: Self-hosted, no third-party API dependency
-- **Domain filters**: `site:` operators in query + client-side filtering for blocked domains
-- **Setup**: Requires running SearXNG instance
+- **Privacy**: self-hosted, no third-party API key
+- **Domain filters**: `allowed_domains` become `site:` operators in the query; results from `blocked_domains` are removed afterwards. A blocked domain must match the host name exactly; subdomains are not included
 
 ---
 
 ## Domain Filters
 
-Both `WebSearch` tools accept `allowed_domains` and `blocked_domains` arrays. Agents can use these to scope searches:
+`WebSearch` accepts `allowed_domains` and `blocked_domains`, and `max_results` from 1 to 20 (default 5):
 
-```
-Tool call: WebSearch({
-  query: "Go concurrency patterns",
-  allowed_domains: ["go.dev", "github.com/golang"],
-  blocked_domains: ["medium.com"]
-})
+```json
+{
+  "query": "Go concurrency patterns",
+  "allowed_domains": ["go.dev", "pkg.go.dev"],
+  "max_results": 10
+}
 ```
 
-Filtering behavior varies by backend — see [Backend Behavior](#backend-behavior) above.
+---
+
+## Fetching Pages
+
+`WebFetch` downloads a page and returns it as Markdown.
+
+- `http://` addresses are tried over HTTPS first.
+- If the page redirects to another domain, the redirect is reported instead of followed. The agent can then fetch the new address.
+- A fetch may take up to 30 seconds. Results are cached for 15 minutes, and long pages are cut at 100,000 characters.
+- With `prompt`, the default model of the default provider extracts the requested information from the page. If the default provider is a CLI provider, the page itself is returned.
+- `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the daemon are respected, also for searches.
+
+### Local and Private Addresses
+
+`WebFetch` refuses to connect to the local machine and to private networks (error code `PERMISSION`), including through redirects and host names that resolve to such addresses. If agents need to read pages on your own network, allow it in the global `~/.config/rnix/config.yaml` and restart the daemon:
+
+```yaml
+web:
+  allow_private_network: true
+```
+
+Link-local addresses such as `169.254.169.254` stay blocked. A project cannot change this setting. A SearXNG backend on a local address works without it.
 
 ---
 
@@ -114,47 +134,44 @@ Filtering behavior varies by backend — see [Backend Behavior](#backend-behavio
 
 | Symptom | Fix |
 |---------|-----|
-| `WebSearch backend not configured...` | Set one of the three env vars, or write `web-search.yaml` |
-| `tavily: HTTP 401` / `exa: HTTP 401` | API key invalid or revoked — verify the env var value |
-| `tavily: HTTP 429` | Free-tier rate limit — wait or upgrade |
-| `[web] backend X skipped: missing API key` | YAML lists backend X but its `api_key_env` resolves empty |
+| `web_search backend not configured` | Set one of the three variables, or write `web-search.yaml` |
+| `tavily: HTTP 401` / `exa: HTTP 401` | The API key is invalid or revoked |
+| `tavily: HTTP 429` | Rate limit reached — wait or upgrade |
+| `[web] backend X skipped: missing API key (set …)` in the daemon log | `web-search.yaml` lists backend X, but the variable in its `api_key_env` is not set |
+| `WebFetch` fails with `PERMISSION` | The address is local or private (see above), or the site answered 401, 402 or 403 |
 
-Errors surface to the agent as `DriverError` — the LLM can choose to retry, switch strategy, or surface a config hint. There is no silent failure path.
+Errors are returned to the agent as the result of the tool call, so it can retry or try another way.
 
 ---
 
 ## Using Web Tools in Skills
 
-Add `/dev/web` to a skill's `allowed-tools` to enable web access:
+List the tools in the skill's `allowed-tools`:
 
 ```yaml
 ---
 name: web-research
 description: "Search the web for technical information"
-allowed-tools: /dev/web /dev/fs
+allowed-tools: WebSearch WebFetch Read
 ---
 ```
 
-Agents with this skill can then invoke `WebSearch` and `WebFetch` during reasoning.
+`/dev/web` stands for both web tools. An agent whose skills declare no tools at all may use them too.
 
 ---
 
 ## stracing Web Operations
 
 ```bash
-$ rnix strace 1
-[  3.421s] Open("/dev/web") → FD(5)
-[  3.423s] Write(FD(5), {"tool":"WebSearch","query":"Go generics tutorial"}) → ok  1200ms
-[  4.623s] Read(FD(5), 65536) → [{"title":"...","url":"...","snippet":"..."}]  1ms
-[  4.625s] Write(FD(5), {"tool":"WebFetch","url":"https://go.dev/doc/tutorial/generics"}) → ok  800ms
-[  5.425s] Read(FD(5), 65536) → "# Tutorial: Getting started with generics..."  2ms
-[  5.428s] Close(FD(5)) → ok
+rnix strace <pid>
 ```
+
+Each call of a web tool shows up as operations on `/dev/web`, with duration and any error.
 
 ---
 
 ## Related Documentation
 
-- [Configuration](/guide/configuration) — `web-search.yaml` details
+- [Configuration](/guide/configuration) — All configuration files
 - [Core Concepts](/guide/concepts) — VFS device model
 - [LLM Providers](/guide/llm-providers) — Provider configuration

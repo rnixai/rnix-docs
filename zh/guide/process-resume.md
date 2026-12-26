@@ -1,64 +1,58 @@
 # 进程暂停、恢复与故障恢复
 
-Rnix 通过一等暂停/恢复原语和"Dead 即冻结"的恢复哲学重新定义了进程生命周期。进程可以在执行中途被挂起、跨 daemon 重启持久化、以及从磁盘恢复——包括历史（Dead/Zombie）进程。
+进程可以在执行中途暂停、跨 daemon 重启保留，并从磁盘继续运行。已经结束的进程也可以继续。
 
 ---
 
 ## 设计哲学
 
-传统 Unix 将"死亡"视为终态——进程一旦退出就不复存在。Rnix 将 **Dead 视为冻结状态**：进程数据持久化存储在磁盘上，直到垃圾回收清理为止。任何 Dead、Zombie 或 Suspended 状态的进程都可以通过 `rnix resume` 复活。
+传统 Unix 将"死亡"视为终态——进程一旦退出就不复存在。Rnix 将 **Dead 视为冻结状态**：进程数据保留在磁盘上，直到垃圾回收清理。任何 Dead、Zombie 或 Suspended 状态的进程都可以用 `rnix resume` 继续。
 
-这一设计解决了一个反复出现的痛点：daemon 崩溃、手动 kill 或自然完成都会在磁盘上留下完整的观测轨迹（步骤、事件、上下文画像、检查点数据），但却无法继续运行。
-
-**核心原则**：恢复**不是状态转移**——它是"基于历史构建一个新进程"。状态机（Created → Running → Zombie → Dead）保持不变。恢复操作会衍生出一个以先前执行数据为种子的新进程。
+**核心原则**：恢复是基于已保存的历史构建一个新的运行进程。它得到新的 PID，但 UUID 不变，因此应使用 UUID 来长期指代一个进程（`rnix ps -a --uuid`）。
 
 ---
 
 ## 进程状态
 
-| 状态 | 含义 | 可恢复？ | 是否持久化？ |
-|------|------|---------|------------|
-| **Created** | 已分配，尚未启动 | — | 否 |
-| **Running** | 推理循环执行中 | — | 存活于 procTable |
-| **Suspended** | SIGPAUSE 生效，循环阻塞 | `rnix resume` | `.rnix/data/steps/<uuid>/` |
-| **Zombie** | 推理结束，等待 reaper | `rnix resume` | `.rnix/data/steps/<uuid>/` |
-| **Dead** | 已回收，从 procTable 移除 | `rnix resume` | `.rnix/data/steps/<uuid>/` |
+| 状态 | 含义 | 可恢复？ |
+|------|------|---------|
+| **Created** | 已分配，尚未启动 | — |
+| **Running** | 推理循环执行中 | — |
+| **Suspended** | 被用户或内核暂停 | 是 |
+| **Zombie** | 已结束，资源尚未释放 | 是 |
+| **Dead** | 已结束，资源已释放 | 是 |
+
+进程数据保存在 `<数据目录>/projects/<project-id>/steps/<uuid>/`，`<数据目录>` 默认为 `~/.local/share/rnix`。不属于任何项目的进程使用 `<数据目录>/global/steps/<uuid>/`。
 
 ### 自动挂起
 
-除 SIGPAUSE 外，内核在以下情况会主动挂起进程（原因显示在 `suspend_reason` 中）：
+内核也会主动挂起进程，原因显示在 `suspend_reason` 中：
 
 | 原因 | 触发条件 | 恢复方式 |
 |------|---------|---------|
-| `quota_exhausted` | 提供商额度窗口耗尽，或所需等待超过重试预算 | 服务端声明了窗口重置时间时到点自动恢复（`resume_at_ms`）；否则 `rnix resume` |
-| `context_full` | 单步输入超过 `context_budget` | `rnix resume`，继续前会先压缩/清理上下文 |
+| `quota_exhausted` | 提供商额度窗口耗尽，或所需等待超过重试预算 | 提供商声明的窗口重置后自动恢复（`resume_at_ms`）；否则 `rnix resume` |
+| `context_full` | 单步输入超过 `context_budget`，压缩后仍然超过 | `rnix resume`，继续前会先压缩上下文 |
 | `loop_detected` | 同一动作与结果重复达到循环阈值的 2 倍 | `rnix resume`（可配合 `--new-input` 引导方向） |
-| `budget_exhausted` | `max_tokens` 预算用尽 | `rnix resume` |
+| `budget_exhausted` | `max_tokens` 或 `max_cost` 用尽 | `rnix resume` |
+| `daemon_shutdown` | 进程运行时 daemon 停止 | daemon 再次启动时自动恢复 |
 
-Supervisor 不会重启因 `quota_exhausted` 挂起的子进程，而是等待窗口重置，避免重启后立刻再次挂起。
+由你暂停的进程，原因为 `user_suspended`（`rnix suspend`）或 `user_paused`（Dashboard 或 `SIGPAUSE`）。
 
-### SIGPAUSE / SIGRESUME
+Supervisor 不会重启被你暂停的子进程，也不会重启因 `quota_exhausted` 挂起的子进程，而是等它们继续。其他自动挂起按重启策略处理：先结束旧进程，再启动新的。
 
-用于进程暂停和恢复的信号：
+### 挂起与恢复
 
 ```bash
-# 挂起运行中的进程
-rnix suspend <pid>            # 单进程（SIGPAUSE）
-
-# 恢复已挂起或历史进程
-rnix resume <pid|uuid>        # 从持久化状态恢复
-rnix resume --fork <pid|uuid> # 新 UUID，链接到原进程
+rnix suspend <pid>             # 暂停一个运行中的进程
+rnix resume <pid|uuid>         # 继续运行
+rnix resume --fork <pid|uuid>  # 以新进程、新 UUID 继续
 ```
 
-::: tip 子树挂起
-**没有顶层 `rnix pause --subtree` CLI 命令**。挂起整个进程子树**仅在 Dashboard 内可用**（由其通过 IPC 驱动）。顶层 CLI 只暴露单进程的 `rnix suspend <pid>`。
-:::
-
-暂停时，推理循环在下一个 I/O 边界处阻塞——进程保持 `Running` 状态且 `IsPaused = true`。耗时计时器冻结。心跳监控跳过已暂停的进程（它们有意停止发送心跳）。
+挂起会取消正在进行的 LLM 调用，恢复后重做这一步。挂起期间耗时停止累计。
 
 ### 子树操作
 
-`SubtreeManager` 提供跨进程树的统一挂起/恢复。该能力**仅通过 Dashboard 暴露**（由其通过 IPC 驱动）——没有对应的顶层 CLI 标志：
+`rnix suspend` 只影响单个进程。要连同后代一起暂停，在[仪表盘](/zh/guide/dashboard)中选中进程按 `p`，按 `r` 恢复。
 
 ```
 PID 1 orchestrator (Running)
@@ -66,12 +60,10 @@ PID 1 orchestrator (Running)
 ├── PID 3 reviewer (Running)
 └── PID 4 researcher (Suspended)
 
-# （Dashboard 对 PID 1 执行子树挂起）
-# 挂起 PID 1、2、3。PID 4 已经处于挂起状态。
-# 树状态：所有成员已挂起，祖先节点知晓挂起原因。
+# 在 PID 1 上按 p：PID 1、2、3 被挂起，PID 4 原本就处于挂起状态。
 ```
 
-恢复向上传播：恢复一个后代进程会唤醒其祖先链，以便 orchestrator 可以继续管理其子树。
+暂停和恢复只作用于所选进程及其后代，不会改变它的父进程。
 
 ---
 
@@ -79,7 +71,7 @@ PID 1 orchestrator (Running)
 
 | 模式 | 命令 | UUID | 使用场景 |
 |------|------|------|----------|
-| **接续** | `rnix resume <pid\|uuid>` | 保持不变 | daemon 崩溃后的恢复 |
+| **接续** | `rnix resume <pid\|uuid>` | 保持不变 | 暂停、退出或 daemon 崩溃后继续 |
 | **分叉** | `rnix resume --fork <pid\|uuid>` | 新 UUID + `origin_uuid` | Git 式探索 |
 | **截断分叉** | `rnix resume --fork --from-step N <pid\|uuid>` | 新 UUID | 从历史中途重试 |
 | **引导恢复** | `rnix resume --new-input <text> <pid\|uuid>` | 保持不变（配 `--fork` 则为新 UUID） | 带新输入继续 |
@@ -87,130 +79,144 @@ PID 1 orchestrator (Running)
 
 ### 接续模式
 
-保留原始 UUID。最适合透明恢复场景：
-
 ```bash
-# Daemon 在第 12/20 步时崩溃
-$ rnix daemon status
-# ... daemon 已重启 ...
-
-$ rnix resume abc123-def456
-[kernel] 正在从检查点恢复 UUID abc123（第 10/20 步）...
-[kernel] PID 5 已启动 (deepseek/deepseek-flash) | 从 abc123 恢复
+$ rnix resume <uuid>
+Process resumed: PID 5 (UUID <uuid>), continuing from step 11
 ```
 
-对于 Suspended 进程：使用 `checkpoint.json` 进行完整上下文恢复（最快路径）。  
-对于 Dead/Zombie 进程：回放 `steps.jsonl` 历史。无检查点时会退回到此方式。
+恢复以下内容：
+
+| 内容 | 来源 |
+|------|------|
+| 系统提示词 | `process-meta.json`，保持不变 |
+| 对话 | `checkpoint.json` 和 `steps.jsonl` 中较新的一份 |
+| 提供商、模型、工具限制、MCP 服务器、token 计数、启动设置 | `proc-info.json` |
+
+- 正在等待子进程的进程，恢复后继续等同一个子进程；子进程已结束则直接使用它的结果。
+- 其他被打断的工具调用会告知 LLM 已中断，由它确认当前状态。
+- 正在执行意图的进程继续执行同一个意图；崩溃之后使用 `rnix intent resume <intent-id>`。见[意图系统](/zh/guide/intent-system)。
 
 ### 分叉模式
 
-创建新 UUID，并通过 `origin_uuid` 链接回原进程。原始进程数据永远不被修改：
+创建一个新进程，带有新 UUID 和指向原进程的 `origin_uuid`。原进程的数据不会改变：
 
 ```bash
-$ rnix resume --fork abc123-def456
-[kernel] 正在从 abc123 分叉 → 新 UUID xyz789...
-[kernel] PID 6 已启动 (deepseek/deepseek-flash) | 从 abc123 分叉
+$ rnix resume --fork <uuid>
+Process forked: PID 6 (UUID <new-uuid>), continuing from step 11
 ```
 
-Dashboard 显示其谱系：`xyz789（forked from abc123）`。
+Dashboard 进程详情中的 Lineage 部分显示来源进程和分叉。分叉出的进程不会接管原进程的子进程和意图。
 
 ### 截断分叉
 
-跳转到特定步骤，适用于修正执行中途的错误：
+从指定步骤重新开始，例如用来纠正错误：
 
 ```bash
-$ rnix resume --fork --from-step 5 abc123
-# 回放历史至第 5 步，然后从第 6 步开始推理
+rnix resume --fork --from-step 5 <uuid>
+# 恢复到第 5 步为止的历史，然后从第 6 步继续
 ```
 
-> **注意**：`--from-step` 需要历史路径。与检查点存在冲突时——`ErrInvalid` 如果两者同时适用。
+> **注意**：`--from-step` 要和 `--fork` 一起使用。不带 `--fork` 时，如果进程已有检查点，回退到之前的步骤会被拒绝。
 
 ### 引导恢复（`--new-input`）
 
-_0.11.0 新增。_ 向被恢复的对话注入一段新的用户消息。历史上下文恢复完成后，这段文本会作为下一轮用户输入追加进去，然后再继续推理——从而在保留完整既往上下文的同时，用新的指令引导进程：
+在恢复的对话之后追加一条新的用户消息，在保留上下文的同时改变方向：
 
 ```bash
-$ rnix resume --new-input "现在只聚焦 auth 模块" abc123
-# 恢复 abc123 的上下文，追加新的一轮用户输入，然后继续推理
+rnix resume --new-input "现在只聚焦 auth 模块" <uuid>
 ```
 
-配合 `--fork` 即可在不修改原始运行的前提下探索新方向：
+配合 `--fork` 可以在不改变原运行的前提下尝试新方向：
 
 ```bash
-$ rnix resume --fork --new-input "换个思路试试" abc123
+rnix resume --fork --new-input "换个思路试试" <uuid>
 ```
+
+### CLI 提供商
+
+`claude-cli`、`codex-cli`、`cursor-cli` 和 `qwen-cli` 的对话保存在外部 CLI 中。Rnix 记录会话 ID，恢复时让 CLI 继续同一个会话。
+
+无法继续时，Rnix 会打印警告、记录 `ResumeWarning` 事件，并**从原始任务重新开始，已做过的步骤可能重复执行**。以下情况会这样：
+
+- 中断之前 CLI 还没有任何输出；
+- CLI 中已经没有这个会话；
+- 换了提供商，或曾由 fallback 提供商完成过调用；
+- 使用了 `--from-step`；
+- 对 `cursor-cli` 或 `qwen-cli` 使用了 `--fork`。
+
+### 脚本与 Supervisor
+
+- 已暂停的脚本（`rnix run`）或 supervisor 用 `rnix resume` 从原处继续，PID 不变。不支持 `--fork`、`--from-step` 和 `--new-input`。
+- daemon 停止后脚本无法继续，需要重新运行；脚本启动的智能体可以单独恢复。
+- daemon 停止时 supervisor 树会结束，下次启动时按 `init.yaml` 重新创建。
 
 ---
 
 ## 检查点系统
 
-周期性最大努力检查点防止长时间运行的任务从零重启：
+检查点在进程运行期间保存对话，避免长任务在崩溃后从零开始：
 
-- **频率**：每 5 个推理步骤或每 30 秒（以先到者为准）
-- **格式**：`.rnix/data/steps/<uuid>/` 目录下的 `checkpoint.json`
-- **内容**：完整上下文快照、工具状态、进度标记
-- **失败语义**：检查点写入失败不会阻塞推理循环
+- **频率**：每 5 个推理步骤或每 30 秒，以先到者为准；进程挂起和 daemon 停止时也会写入
+- **失败语义**：检查点写入失败不会中断进程
+- **检查点损坏**：改用 `steps.jsonl` 重建历史
+
+可在 `~/.config/rnix/config.yaml` 中调整频率：
+
+```yaml
+checkpoint:
+  interval_steps: 5
+  interval_seconds: 30
+```
+
+进程的文件：
 
 ```
-.rnix/data/steps/<uuid>/
-├── steps.jsonl          # 推理步骤（LLM 请求/响应）
-├── events.jsonl         # Syscall 事件（实时 EventWriter）
-├── ctx-profile.json     # 上下文热力图快照（reap 时保存）
+<数据目录>/projects/<project-id>/steps/<uuid>/
+├── steps.jsonl          # 推理步骤
+├── events.jsonl         # Syscall 事件
+├── raw.jsonl            # 原始 LLM 请求与响应
+├── ctx-profile.json     # 上下文热力图快照
 ├── process-meta.json    # 系统提示词 + 工具定义
-├── proc-info.json       # 进程元数据快照
-└── checkpoint.json      # 周期性检查点（每 5 步 / 30 秒）
+├── proc-info.json       # 进程元数据与启动设置
+└── checkpoint.json      # 最新的检查点
 ```
 
 ---
 
 ## Daemon 重启持久化
 
-已暂停的进程及其数据在 daemon 重启后仍然存在：
+- **关闭时**：运行中的进程以 `daemon_shutdown` 为原因挂起并保存。
+- **启动时**：从磁盘载入已挂起的进程，它们以新的 PID 重新出现在 `rnix ps` 中。因 daemon 停止而挂起的自动继续；因其他原因挂起的保持原状，直到你恢复它们或额度窗口重置。
+- **崩溃之后**：当时正在运行的进程不会自动继续，用 UUID 恢复即可，最多丢失正在进行的那一步。
 
-- **关闭时**：已暂停进程通过 `LoadSuspendedFromDisk` 序列化到磁盘
-- **启动时**：daemon 扫描 `.rnix/data/steps/` 并还原已暂停进程
-- **PID 种子值**：PID 计数器从磁盘种子值开始（`max(已有 PID)`），防止 PID 复用
-- **占位运行时状态**：已暂停进程获得一个还原后的占位对象，在显式恢复前持有状态
-
-```bash
-# 重启前
-$ rnix ps
-PID  STATE       AGENT
-1    Running     orchestrator
-2    Suspended   coder
-
-# Daemon 重启后
-$ rnix ps
-PID  STATE       AGENT
-3    Suspended   coder          # 从磁盘还原，PID 重新种子化
-
-$ rnix resume <pid|uuid>
-# 从检查点恢复，继承还原后的 PID
-```
+重启后不会重复使用以前进程的 PID。
 
 ---
 
 ## 垃圾回收
 
-长期存留的数据需要清理。在 `~/.config/rnix/config.yaml` 中配置：
+在 `~/.config/rnix/config.yaml` 中配置清理：
 
 ```yaml
 gc:
-  retention_days: 30      # 示例值，非默认值。删除超过 N 天的条目
-  max_entries: 500        # 示例值，非默认值。最多保留 N 条历史记录
-  interval_seconds: 3600  # 后台扫描间隔（最小 60，默认 1 小时）
+  retention_days: 30        # 示例。删除结束超过 N 天的进程；默认 0 = 关闭
+  max_entries: 500          # 示例。每个项目最多保留 N 个已结束的进程；默认 0 = 关闭
+  interval_seconds: 3600    # 后台扫描间隔（最小 60，默认 1 小时）
+  raw_retention_days: 30    # 删除 N 天未写入的 raw.jsonl；默认 30，0 = 关闭
+  raw_max_total_mb: 10240   # raw.jsonl 的总大小上限，从最旧的删起；默认 10240，0 = 关闭
+  compress_after_days: 1    # N 天后压缩已结束进程的记录；默认 1，0 = 关闭
 ```
 
 ::: warning 默认值
-`retention_days` 和 `max_entries` **均默认为 `0`（GC 关闭）**——见 `kernel/gc_config.go`。上面的 `30` / `500` 仅为示例，必须显式设置才能启用垃圾回收。
+`retention_days` 和 `max_entries` 默认都为 `0`：进程数据永久保留。默认只清理 `raw.jsonl`，恢复进程不需要它。
 :::
 
 ### GC 规则
 
-- `retention_days` 和 `max_entries` 组合生效——满足任一条件即触发清理
-- 将两者都设为 0 可完全禁用 GC daemon
-- **Running 和 Suspended 进程永久豁免**
-- 损坏的 `proc-info.json` 或缺失 `dead_at` → 跳过并记录警告日志
+- 超过 `retention_days` 或 `max_entries` 任一限制的进程会被清理
+- **Running 和 Suspended 进程永远不会被清理**
+- `proc-info.json` 损坏或没有结束时间的进程会跳过
+- 压缩把 `steps.jsonl`、`events.jsonl` 和 `raw.jsonl` 变为 `.zst` 文件（小于 64 KB 的不处理），rnix 命令照常读取
 
 ### CLI
 
@@ -224,18 +230,19 @@ rnix gc --json             # JSON 输出（隐含 --force）
 
 ---
 
-## IPC 命令
+## 命令
 
 | 命令 | 说明 |
 |------|------|
-| `rnix suspend <pid>` | 挂起进程（SIGPAUSE） |
-| `rnix resume <pid\|uuid>` | 从持久化状态恢复 |
-| `rnix resume --fork <pid\|uuid>` | 以新 UUID 恢复 |
-| `rnix resume --fork --from-step N <pid\|uuid>` | 从第 N 步恢复 |
-| `rnix resume --new-input <text> <pid\|uuid>` | 恢复时追加一轮新的用户输入 |
+| `rnix suspend <pid>` | 挂起进程 |
+| `rnix resume <pid\|uuid>` | 继续运行进程 |
+| `rnix resume --fork <pid\|uuid>` | 以新进程、新 UUID 继续 |
+| `rnix resume --fork --from-step N <pid\|uuid>` | 从第 N 步分叉 |
+| `rnix resume --new-input <text> <pid\|uuid>` | 带一条新的用户消息继续 |
 | `rnix compose resume --node <name>` | 恢复 Compose DAG 节点 |
-| `rnix ps -a` | 列出所有进程，包括可恢复的 Dead/Suspended 进程 |
-| `rnix gc` | 垃圾回收旧进程数据 |
+| `rnix intent resume <intent-id>` | 继续被中断的意图 |
+| `rnix ps -a --uuid` | 列出所有进程（含已结束的）及其 UUID |
+| `rnix gc` | 清理旧进程数据 |
 
 ---
 

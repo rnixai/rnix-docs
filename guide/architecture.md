@@ -1,6 +1,6 @@
 # Rnix Architecture
 
-This document is intended for contributors who want to deeply understand Rnix's internal design. It is recommended to first familiarize yourself with [Core Concepts](concepts.md) before reading — concept definitions are not repeated here; instead, the focus is on **design decisions, interface boundaries, data flow, and extension paths**.
+This document is intended for contributors who want to deeply understand Rnix's internal design. It is recommended to first familiarize yourself with [Core Concepts](/guide/concepts) before reading — concept definitions are not repeated here; instead, the focus is on **design decisions, interface boundaries, data flow, and extension paths**.
 
 > For specific API signatures and parameter details, see the [Reference Manual](/reference/).
 > For hands-on operational guides, see the [Tutorials](/tutorials/).
@@ -13,6 +13,7 @@ This document is intended for contributors who want to deeply understand Rnix's 
 2. [Process Model](#_2-process-model)
 3. [Driver Layer](#_3-driver-layer)
 4. [Context Management](#_4-context-management)
+5. [Step Recording System](#_5-step-recording-system)
 
 ---
 
@@ -23,52 +24,48 @@ This document is intended for contributors who want to deeply understand Rnix's 
 The Rnix kernel uses an **interface composition pattern** — system calls are classified by function into independent sub-interfaces, and a unified `KernelImpl` struct composes their implementations. This design choice emerges from the intersection of the OS metaphor and Go language characteristics:
 
 - **Unix microkernel metaphor**: Traditional microkernels separate process management, filesystem, and IPC into independent servers. Rnix simulates this separation within a single process using interface boundaries, with each sub-interface taking responsibility for a single functional domain.
-- **Natural fit with Go interface composition**: Go's philosophy of small interfaces + composition over large interfaces is a perfect match — each sub-interface defines only 2-5 methods, with clear responsibilities, independently testable and evolvable.
+- **Natural fit with Go interface composition**: Go's philosophy of small interfaces + composition over large interfaces is a perfect match — each sub-interface defines only a few methods, with clear responsibilities, independently testable and evolvable.
 
 Design record: Interface composition vs single large interface vs function collection — the core reason for choosing interface composition is **extensibility**: adding a new category of syscalls only requires defining a new interface and implementing it on `KernelImpl`, without affecting compilation or testing of existing sub-interfaces.
 
 ### 1.2 KernelImpl and Sub-Interfaces
 
-`KernelImpl` is the kernel's core implementation struct, defined in `kernel/kernel.go`:
+`KernelImpl` is the kernel's core implementation struct, defined in `kernel/kernel.go`. Its central fields are (excerpt):
 
 ```go
 type KernelImpl struct {
-    procTable   *xsync.SyncMap[types.PID, *Process]
-    vfs         *vfs.VFS
-    ctxMgr      *rnixctx.Manager
-    callbacks   KernelCallbacks
-    reapCh      chan types.PID
-    stopCh      chan struct{}
-    reaperWg    sync.WaitGroup
+    procTable *xsync.SyncMap[types.PID, *Process]
+    vfs       *vfs.VFS
+    ctxMgr    *rnixctx.Manager
+    callbacks KernelCallbacks
+
+    reapCh       chan types.PID
+    stopCh       chan struct{}
+    reaperWg     sync.WaitGroup
     shutdownOnce sync.Once
-    msgQueues   *xsync.SyncMap[types.PID, *MessageQueue]
-    msgSeq      atomic.Uint64
-    procGroups  *xsync.SyncMap[types.PGID, *ProcGroup]
-    mountMgr    MountManager
+
+    mountMgr MountManager
+    // ...
 }
 ```
 
-It implicitly implements the following 6 classified sub-interfaces through its method set:
+It implements these classified sub-interfaces through its method set (except for `MountManager`, which is held as a field):
 
 | Sub-Interface | Methods | Responsibility |
 |---------------|---------|----------------|
 | **ProcessManager** | `Spawn(intent, agent, opts) (PID, error)` | Process creation (allocate PID, context, FD, start reasoning goroutine) |
-|  | `Kill(pid, signal) error` | Send signal to process (SIGTERM/SIGKILL/SIGPAUSE/SIGRESUME) |
+|  | `Kill(pid, signal) error` | Send signal to process |
 |  | `Wait(pid) (ExitStatus, error)` | Block until process ends and trigger reapProcess resource release |
+| **SubtreeManager** | `SuspendSubtree(pid) (int, error)` | Suspend a process and all its running descendants |
+|  | `ResumeSubtree(pid) (affected, skipped int, err error)` | Continue a process and its suspended descendants |
+| **SignalManager** | `Signal(pid, sig) error` | Deliver signal |
+|  | `SigBlock(pid, sig) error` / `SigUnblock(pid, sig) error` | Block and unblock a signal; kernel-internal, no command or tool uses them |
+| **SupervisorManager** | `SpawnSupervisor(spec) (PID, error)` | Create a supervisor tree, used for the `supervisors` in `init.yaml` |
 | **MountManager** | `Mount(path, config) error` | Mount MCP server to `/mnt/mcp/` |
-|  | `Unmount(path) error` | Unmount MCP server |
+|  | `Acquire(path) error` | Add an owner to an existing mount |
+|  | `Unmount(path) error` | Release one owner; the last one closes the connection |
 |  | `UnmountAll() error` | Unmount all MCP (called during Shutdown) |
-| **IPCManager** | `Send(senderPID, targetPID, data) error` | Send message to target process |
-|  | `Recv(pid) (*Message, error)` | Block to receive message |
-|  | `Pipe(writerPID, readerPID) (writeFD, readFD, error)` | Create inter-process pipe |
-| **SignalManager** | `Signal(pid, sig) error` | Deliver signal (includes custom handler dispatch) |
-|  | `SigBlock(pid, sig) error` | Block signal |
-|  | `SigUnblock(pid, sig) error` | Unblock signal and deliver pending |
-| **ProcGroupManager** | `JoinGroup(pid, groupID) error` | Join process group |
-|  | `LeaveGroup(pid, groupID) error` | Leave process group |
-|  | `GetProcGroup(groupID) ([]PID, error)` | Query process group member list |
-|  | `SignalGroup(groupID, signal) error` | Broadcast signal to process group |
-| **SupervisorManager** | `SpawnSupervisor(spec) (PID, error)` | Create supervisor tree node |
+|  | `ListMounts() []MCPMount` | List current mounts |
 
 Compile-time interface compliance check ensures `KernelImpl` satisfies the `ProcessManager` constraint:
 
@@ -82,19 +79,27 @@ var _ ProcessManager = (*KernelImpl)(nil)
 
 ```go
 type KernelCallbacks interface {
-    OnSpawn(pid types.PID, intent, provider, model string)
+    OnSpawn(pid types.PID, intent, provider, model, uuid string)
     OnStep(pid types.PID, step int, total int)
+    OnStepComplete(pid types.PID, step int, action string, summary string, hasError bool, durationMs float64)
     OnComplete(pid types.PID, result string, exit ExitStatus)
     OnError(pid types.PID, err error)
+    OnAskUser(pid types.PID, requestID string, questions []byte) ([]byte, error)
+    OnStemDiff(pid types.PID, matches []StemMatchResult, selected []string, fromMemory bool)
+    OnThinking(pid types.PID, step int, text string)
 }
 ```
 
 | Callback | Trigger | Purpose |
 |----------|---------|---------|
-| OnSpawn | After process registered in process table | CLI displays `[kernel] spawning PID N (provider/model)...` |
-| OnStep | At start of each reasonStep loop | CLI displays `[agent] step X/N` |
-| OnComplete | After finishProcess writes ExitStatus | CLI displays final result and exit code |
-| OnError | When exit.Err is non-nil in finishProcess | CLI displays error message |
+| OnSpawn | After process registered in process table | CLI displays `[kernel] spawning PID N (uuid: …, provider/model)...` |
+| OnStep | At start of each reasonStep loop | CLI displays `[agent/N] reasoning step X...` (only with `--verbose`) |
+| OnStepComplete | After a step finishes | CLI displays `[agent/N] step X: summary` |
+| OnThinking | While the LLM is thinking | CLI shows a thinking indicator |
+| OnStemDiff | When the default agent picks Skills | CLI displays the selected Skills |
+| OnAskUser | When the agent asks a question | CLI prompts the user and returns the answer |
+| OnComplete | After the process finishes | CLI displays final result and exit code |
+| OnError | When the process finishes with an error | CLI displays error message |
 
 Passing `nil` disables callbacks (silent mode), suitable for testing and embedded integration.
 
@@ -107,13 +112,13 @@ CLI Layer                Kernel Layer              VFS/Driver Layer
   │                        │                         │
   │  Spawn(intent, agent)  │                         │
   ├───────────────────────>│                         │
-  │                        │  CtxAlloc(64)           │
+  │                        │  CtxAlloc(0)            │
   │                        ├────────────────────────>│ context.Manager
   │                        │                         │
-  │                        │  SetSystemPrompt(cid)   │
+  │                        │  Set prompt sections    │
   │                        ├────────────────────────>│ context.Manager
   │                        │                         │
-  │                        │  Open(/dev/llm/claude)  │
+  │                        │  Open(/dev/llm/...)     │
   │                        ├────────────────────────>│ vfs.DeviceRegistry
   │                        │                         │
   │                        │  [Start reasoning goroutine]
@@ -122,32 +127,32 @@ CLI Layer                Kernel Layer              VFS/Driver Layer
   │<───────────────────────│                         │
   │                        │                         │
   │                     ┌──┤ reasonStep loop         │
-  │     OnStep(1/10)    │  │                         │
+  │     OnStep(step 1)  │  │                         │
   │<────────────────────┤  │  BuildPrompt(cid)       │
   │                     │  ├────────────────────────>│ context.Manager
   │                     │  │                         │
   │                     │  │  Write(llmFD, req)      │
-  │                     │  ├────────────────────────>│ /dev/llm/claude
+  │                     │  ├────────────────────────>│ /dev/llm/...
   │                     │  │                         │
   │                     │  │  Read(llmFD)            │
-  │                     │  ├────────────────────────>│ /dev/llm/claude
+  │                     │  ├────────────────────────>│ /dev/llm/...
   │                     │  │                         │
-  │                     │  │  [Parse action]         │
+  │                     │  │  [Read tool calls]      │
   │                     │  │                         │
-  │                     │  │  If tool_call:          │
+  │                     │  │  For each tool call:    │
   │                     │  │  Open/Write/Read/Close   │
   │                     │  ├────────────────────────>│ /dev/fs, /dev/shell, ...
   │                     │  │                         │
   │                     │  │  AppendToolResult(cid)   │
   │                     │  ├────────────────────────>│ context.Manager
   │                     │  │                         │
-  │                     └──┤ If text → complete      │
+  │                     └──┤ No tool calls → done    │
   │                        │                         │
   │                        │  finishProcess(exit)     │
   │   OnComplete(result)   │                         │
   │<───────────────────────│                         │
   │                        │                         │
-  │  Wait(pid) / Reap      │                         │
+  │  Reap (IPC server)     │                         │
   ├───────────────────────>│  reapProcess sequence   │
   │                        ├────────────────────────>│ CtxFree, CloseAll, ...
 ```
@@ -156,17 +161,18 @@ CLI Layer                Kernel Layer              VFS/Driver Layer
 
 **Adding a new syscall:**
 
-1. Define a new interface in `kernel/kernel.go` (e.g., `type FooManager interface { ... }`)
+1. Define a new interface in `kernel/` (e.g., `type FooManager interface { ... }`)
 2. Implement methods on `KernelImpl`
 3. Add compile-time check: `var _ FooManager = (*KernelImpl)(nil)`
-4. Register the new syscall name in `debug.NewEvent`
+4. Emit an event with `emitEvent` so that strace shows the call
 5. Add an IPC method (`ipc/protocol.go`) so CLI can invoke it
 
 **Adding a new device driver:**
 
 1. Implement a `vfs.VFSFileFactory` function
-2. Call `devRegistry.Register(path, factory)` in the initialization code in `cmd/rnix/main.go`
-3. VFS automatically handles Open/Read/Write/Close routing
+2. If agents should use the device through tools, implement `ToolDescriptor` on the driver
+3. Call `devReg.RegisterWithDriver(path, factory, driver)` in the initialization code in `cmd/rnix/main.go`
+4. VFS automatically handles Open/Read/Write/Close routing
 
 ---
 
@@ -174,21 +180,21 @@ CLI Layer                Kernel Layer              VFS/Driver Layer
 
 ### 2.1 Process Struct Design
 
-`Process` is defined in `kernel/process.go` and is the complete runtime representation of a Rnix process. Fields are grouped by function:
+`Process` is defined in `kernel/process.go` and is the complete runtime representation of a Rnix process. The most important fields, grouped by function:
 
 **Identity and State (immutable / mu-protected):**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | PID | `types.PID` | Globally unique, immutable after creation |
-| UUID | `uuid.UUID` | UUID v7 — globally unique across daemon restarts, time-ordered |
+| UUID | `string` | UUID v7 — globally unique across daemon restarts, time-ordered |
 | PPID | `types.PID` | Parent process PID, modifiable when orphan is reparented |
 | State | `types.ProcessState` | Current state machine state, mu-protected |
 | Intent | `string` | Intent description at creation, immutable |
 | Skills | `[]string` | List of loaded skill names |
 | Children | `[]types.PID` | Child process PID list |
 | CreatedAt | `time.Time` | Process creation time (used for elapsed and strace timestamps) |
-| Exit | `*ExitStatus` | Non-nil when Zombie/Dead, records exit status |
+| Exit | `*ExitStatus` | Set when the process ends or is suspended, records exit status |
 
 **Resources and Channels:**
 
@@ -206,22 +212,17 @@ CLI Layer                Kernel Layer              VFS/Driver Layer
 |-------|------|-------------|
 | Result | `string` | Final reasoning output |
 | TokensUsed | `int` | Cumulative token consumption |
-| ContextBudget | `int` | Token budget (0 = unlimited) |
-| AllowedDevices | `[]string` | Device whitelist (nil = all allowed) |
+| ContextBudget | `int` | Largest prompt a single step may send, in tokens (0 = unlimited) |
+| MaxTokens / MaxCost | `int64` / `float64` | Budget for the whole process (0 = unlimited) |
+| AllowedTools / AllowedDevices | `[]string` | Tool and device whitelists (empty = all allowed) |
 | MCPMounts | `[]string` | Auto-mounted MCP paths |
 
-**Concurrency Subsystems (all mu-protected):**
+**Suspension (mu-protected):**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| groups | `[]types.PGID` | Process group memberships |
-| sigHandlers | `map[Signal]SignalHandler` | Custom signal handlers |
-| blockedSignals | `map[Signal]struct{}` | Blocked signal set |
-| pendingSignals | `map[Signal]struct{}` | Pending signal set |
-| resumeCh | `chan struct{}` | SIGPAUSE/SIGRESUME coordination (`nil` = not paused) |
-| pausedAt | `time.Time` | Timestamp when Pause() was called; zero if not paused |
-| threads | `map[TID]*Thread` | Thread table |
-| coroutines | `map[CoID]*Coroutine` | Coroutine table |
+| SuspendReason | `string` | Why the process is suspended; empty while running |
+| pausedAt | `time.Time` | When the current suspension started; zero if not suspended |
 
 **Synchronization Primitives:**
 
@@ -235,25 +236,32 @@ CLI Layer                Kernel Layer              VFS/Driver Layer
 
 ### 2.2 State Machine
 
-Process states follow strict one-directional transition rules; rollback is not allowed:
+Process states follow a fixed set of transitions. Apart from Running ⇄ Suspended, there is no way back:
 
 ```
 Created ──Start()──→ Running ──Terminate()──→ Zombie ──Reap()──→ Dead
+                      │   ▲                                       ▲
+              suspend ▼   │ resume                                │
+                     Suspended ───────────── kill ────────────────┘
 ```
 
 | Transition | Method | Trigger |
 |------------|--------|---------|
 | Created → Running | `Start()` | Reasoning goroutine launches |
-| Running → Zombie | `Terminate(exit)` | Reasoning complete/error/timeout/Kill/budget exceeded |
-| Zombie → Dead | `Reap()` | Wait call or auto-reaper cleanup |
+| Running → Zombie | `Terminate(exit)` | Reasoning complete/error/timeout/Kill |
+| Running → Suspended | `suspendProcess` | User pause, a limit is reached (budget, context, provider quota, loop), or daemon shutdown |
+| Suspended → Running | `ResumeSubtree` / resume | Continues in the same process |
+| Suspended → Dead | Kill | No goroutine is left to wait for, so the Zombie state is skipped |
+| Zombie → Dead | `Reap()` | End of the spawn stream, a Wait call, or auto-reaper cleanup |
 
 State transition logic uses a `validTransitions` table-driven approach:
 
 ```go
 var validTransitions = map[types.ProcessState][]types.ProcessState{
-    types.StateCreated: {types.StateRunning},
-    types.StateRunning: {types.StateZombie},
-    types.StateZombie:  {types.StateDead},
+    types.StateCreated:   {types.StateRunning},
+    types.StateRunning:   {types.StateZombie, types.StateSuspended},
+    types.StateZombie:    {types.StateDead},
+    types.StateSuspended: {types.StateRunning, types.StateDead},
 }
 ```
 
@@ -274,7 +282,7 @@ func nextPID() types.PID {
 Design decisions:
 
 - **No recycling**: PIDs increase monotonically, never reused. This simplifies process reference lifecycle management — references holding old PIDs won't accidentally point to new processes.
-- **Starting from 1**: PID 0 is reserved for the "kernel/init" virtual process; top-level processes spawned directly by CLI have PPID 0.
+- **Starting from 1**: PID 0 is reserved for the "kernel/init" virtual process; top-level processes spawned directly by CLI have PPID 0. After a restart the daemon continues from the highest recorded PID.
 - **Atomic operations**: No locking needed; multiple concurrent Spawns are safe.
 
 ### 2.4 Goroutine Lifecycle Management
@@ -282,21 +290,21 @@ Design decisions:
 Each process has a **dedicated reasoning goroutine**, launched during Spawn:
 
 ```go
-proc.wg.Add(1)
-go func() {
-    defer proc.wg.Done()
+proc.wg.Go(func() {
+    defer k.recoverProcessPanic(proc)
     defer func() { _ = k.vfs.CloseAll(proc.PID) }()
     _ = proc.Start()    // Created → Running
+    // ...
     k.reasonStep(proc, llmFD, opts)
-}()
+})
 ```
 
 Key constraints:
 
-1. **wg tracking**: `wg.Add(1)` is called before goroutine launch; `wg.Done()` is ensured via defer. `wg.Wait()` in reapProcess waits for goroutine exit.
-2. **context.Cancel cancellation**: Kill(SIGKILL) calls `proc.Cancel()`; the reasonStep loop checks `proc.ctx.Done()` at the start of each step.
+1. **wg tracking**: `wg.Go` tracks the goroutine; `wg.Wait()` in reapProcess waits for its exit.
+2. **context.Cancel cancellation**: Kill calls `proc.Cancel()`, which also aborts the LLM request in flight. SIGTERM additionally starts a grace period (10 seconds by default) after which the kernel escalates to SIGKILL.
 3. **defer CloseAll**: All open VFS file descriptors are closed before goroutine exit.
-4. **SIGPAUSE/SIGRESUME**: reasonStep calls `proc.WaitIfPaused()` at the start of each step; if `resumeCh` is non-nil, it blocks until Resume closes the channel. If the process context is cancelled while paused (e.g., killed via SIGKILL), the process exits with code 1 and reason `"context cancelled while paused"`. The `pausedAt` field records when the pause started, enabling the dashboard to freeze the elapsed timer at `PausedAt - CreatedAt`. The heartbeat monitor explicitly skips paused processes to avoid false stall detection.
+4. **Pause and resume**: SIGPAUSE cancels the context as well, waits for the goroutine to exit, saves a checkpoint and moves the process to Suspended. Resuming opens the LLM device again and starts a new goroutine that continues with the step after the last completed one. Suspended time is not counted as elapsed time, and the heartbeat monitor only looks at Running processes.
 
 ### 2.5 Resource Release Order
 
@@ -304,50 +312,39 @@ Key constraints:
 
 | Step | Operation | Purpose |
 |------|-----------|---------|
-| 1 | `handleOrphanChildren(proc)` | Reparent running children to PID 0, push zombie children to reapCh |
+| 1 | `handleOrphanChildren(proc)` | Reparent running and suspended children to PID 0, push zombie children to reapCh |
 | 2 | `proc.Cancel()` | Cancel context, notify reasoning goroutine to stop |
 | 3 | `proc.wg.Wait()` | Wait for reasoning goroutine exit (its defer calls CloseAll) |
-| 4 | `close(DebugChan)`, `close(LogChan)` | Nil-ify first then close, preventing race with emitEvent |
-| 5 | `msgQueue.close()` | Close message queue, unblock Recv |
-| 6 | `removeFromAllGroups` | Clean up process group memberships |
-| 7 | `ClearSignalState()` | Clean up signal handler/blocked/pending/resumeCh |
-| 8 | `ClearThreads()` | Cancel all threads and wait for completion |
-| 9 | `ClearCoroutines()` | Clean up coroutines (close resumeCh, drain yieldCh) |
-| 10 | `CtxFree(CtxID)` | Free context space |
-| 11 | `proc.Reap()` | Zombie → Dead state transition |
-| 12 | `RemoveProcess(pid)` | Remove from process table |
+| 4 | Close the step, event and raw writers | Finish the files on disk, including `process-meta.json` |
+| 5 | `close(DebugChan)`, `close(LogChan)` | Nil-ify first then close, preventing race with emitEvent |
+| 6 | Clear remaining kernel state | Signal state and other per-process structures |
+| 7 | `CtxFree(CtxID)` | Save `ctx-profile.json`, then free context space |
+| 8 | `proc.Reap()` | Zombie → Dead state transition |
+| 9 | Save `proc-info.json` | Final process information |
 
-Step order is critical: orphan children must be handled first (step 1), then stop the goroutine (steps 2-3), then close channels (steps 4-5), and finally release resources (steps 10-12).
+Step order is critical: orphan children must be handled first (step 1), then stop the goroutine (steps 2-3), then close files and channels (steps 4-5), and finally release resources (steps 6-9).
 
-### 2.6 Three-Level Concurrency Model
+MCP mounts are released earlier, when the process finishes. The Dead process stays in the process table for 60 seconds before it moves to the history. A Zombie that nobody waits for is reaped automatically.
 
-Rnix provides three granularities of concurrency primitives, mapped to different use cases:
+### 2.6 Concurrency Model
 
-| Level | Primitive | Scheduling Model | Resource Isolation | Use Case |
-|-------|-----------|-------------------|-------------------|----------|
-| **Process** | `Spawn` | Preemptive (independent goroutine + context) | Independent PID, CtxID, FD table | Independent tasks |
-| **Thread** | `SpawnThread` | Preemptive (independent goroutine, shared parent ctx) | Shared parent process context | Parallel subtasks |
-| **Coroutine** | `SpawnCoroutine` | Cooperative (yield/resume) | Shared parent process context | Streaming, state machines |
+The unit of concurrency is the **process**: each one has its own goroutine, PID, context space and FD table. Agents work in parallel by spawning child processes, up to 4 levels deep. Children share no memory; a child returns its result to its parent when it finishes.
 
-The Thread struct contains TID, ParentPID, Intent, State, Done, Result, Err and internal sync fields (mu, cancel, ctx), deriving a child context via `context.WithCancel(parentCtx)`. When the parent process is killed, child Thread contexts are also cancelled.
+See [IPC & Concurrency](/guide/ipc-and-concurrency) for the ways processes work together.
 
-Coroutines use `yieldCh` / `resumeCh` channel pairs for cooperative yielding and resuming, with value passing. ClearCoroutines during process reaping handles two blocking scenarios: blocking on `yieldCh <- value` (resolved by a drain goroutine) and blocking on `<-resumeCh` (resolved by closing the channel).
+### 2.7 Signal System
 
-### 2.7 Process Groups and Signal System
+Rnix has 5 signals:
 
-**Process groups** allow logically grouping multiple processes, broadcasting signals to all members via `SignalGroup`, suitable for batch control in Compose orchestration.
+| Signal | Behavior |
+|--------|----------|
+| SIGTERM | Cancel the context; after the grace period escalate to SIGKILL |
+| SIGKILL | Cancel the context |
+| SIGINT | Cancel the context |
+| SIGPAUSE | Suspend the process and its running descendants |
+| SIGRESUME | Continue the process and its suspended descendants |
 
-**The signal system** supports 5 signals:
-
-| Signal | Blockable | Custom Handler | Default Behavior |
-|--------|-----------|----------------|------------------|
-| SIGTERM | Yes | Yes | Cancel context |
-| SIGKILL | No | No | Force Cancel |
-| SIGINT | Yes | Yes | Cancel context |
-| SIGPAUSE | Yes | Yes | Pause reasoning loop |
-| SIGRESUME | Yes | Yes | Resume reasoning loop |
-
-Signal delivery uses `resolveSignalDisposition` to atomically determine the dispatch path within a single lock hold (blocked → pending / handler / default), avoiding TOCTOU races.
+A termination signal sent to a Suspended process moves it directly to Dead.
 
 ---
 
@@ -367,29 +364,30 @@ type VFSFile interface {
     Stat() (FileStat, error)
 }
 
-type VFSFileFactory func(subpath string, flags OpenFlag) (VFSFile, error)
+type VFSFileFactory func(subpath string, flags OpenFlag, workDir string) (VFSFile, error)
 ```
 
 **Device Registry (`vfs/dev.go`):**
 
-`DeviceRegistry` uses `xsync.Registry` (a `sync.Map`-based registry with register/unregister semantics) to manage path-to-factory mappings:
+`DeviceRegistry` manages path-to-factory mappings, and remembers each driver so that its tools can be discovered:
 
 ```go
 type DeviceRegistry struct {
-    registry *xsync.Registry[VFSFileFactory]
+    registry  *xsync.Registry[VFSFileFactory]
+    driverMap *xsync.SyncMap[string, any]
 }
 ```
 
-- `Register(path, factory)`: Register device (path must be unique; duplicate registration returns error)
+- `Register(path, factory)` / `RegisterWithDriver(path, factory, driver)`: Register device (path must be unique; duplicate registration returns error)
 - `Unregister(path)`: Unregister device (used during MCP Unmount)
-- `Open(path, flags)`: Exact match first, then longest prefix match (`/dev/llm/claude` matches `/dev/llm/claude/subpath`)
+- `Open(path, flags, workDir)`: Exact match first, then longest prefix match (`/dev/fs/src/main.go` matches `/dev/fs`)
 
 **Path Resolution Strategy:**
 
-1. Exact match: `Open("/dev/fs", ...)` → factory("", flags)
-2. Longest prefix match: `Open("/dev/fs/src/main.go", ...)` → factory("/src/main.go", flags)
+1. Exact match: `Open("/dev/fs", ...)` → factory("", flags, workDir)
+2. Longest prefix match: `Open("/dev/fs/src/main.go", ...)` → factory("/src/main.go", flags, workDir)
 
-This allows device drivers to handle subpaths — for example, the `/dev/fs` driver accesses arbitrary files in the host filesystem via subpath.
+This allows device drivers to handle subpaths — for example, the `/dev/fs` driver resolves the subpath against the process's working directory.
 
 **FD Table:**
 
@@ -401,12 +399,20 @@ The following devices are registered at system startup in `cmd/rnix/main.go`:
 
 | Device Path | Driver Package | Description |
 |-------------|---------------|-------------|
-| `/dev/llm/claude` | `drivers/llm` | LLM calls (Claude Code CLI) |
-| `/dev/llm/cursor` | `drivers/llm` | LLM calls (Cursor CLI) |
-| `/dev/fs` | `drivers/fs` | Host filesystem read-only access |
+| `/dev/llm/{provider}` | `drivers/llm` | LLM calls, one device per provider in `providers.yaml` |
+| `/dev/fs` | `drivers/fs` | Read, write, edit and search host files |
 | `/dev/shell` | `drivers/shell` | Shell command execution |
-| `/proc` | `vfs.ProcFS` | Dynamic process info (`/proc/{pid}/status`, `intent`, `context`) |
-| `/mnt/mcp/{pid}-{server}` | Dynamic registration | MCP tools (auto-mounted during Spawn) |
+| `/dev/web` | `drivers/web` | Web fetch and search |
+| `/dev/lsp` | `drivers/lsp` | Language server queries |
+| `/dev/tasks` | `drivers/tasks` | Task list |
+| `/dev/memory/commit`, `/profile`, `/recall` | `drivers/memory` | Long-term memory |
+| `/dev/skills/manage` | `drivers/skills` | Skill management |
+| `/dev/intent` | `drivers/intent` | Intent orchestration |
+| `/dev/tty` | `drivers/tty` | Ask the user a question |
+| `/dev/cron` | `drivers/cron` | Scheduled jobs |
+| `/proc` | `vfs.ProcFS` | Dynamic process info (`/proc/{pid}/status`, `intent`, `context`), read-only |
+
+In addition, MCP servers are mounted at `/mnt/mcp/{pid}-{server}` during Spawn.
 
 ### 3.3 LLMDriver Interface
 
@@ -420,31 +426,39 @@ type LLMDriver interface {
 }
 ```
 
-**LLMRequest:**
+**LLMRequest (main fields):**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | Intent | `string` | User intent |
 | SystemPrompt | `string` | System prompt |
+| Messages | `[]Message` | Conversation history |
+| Tools | `[]ToolDef` | Tools the model may call |
 | Model | `string` | Model identifier (empty = driver default) |
+| ReasoningEffort | `string` | Reasoning effort, passed through unchanged (empty = driver default) |
 | MaxTurns | `int` | Maximum interaction turns |
 | TimeoutMs | `int64` | Timeout in milliseconds |
 
-**LLMResponse:**
+**LLMResponse (main fields):**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | Content | `string` | LLM output content |
+| ToolCalls | `[]ToolCall` | Tools the model wants to call |
+| StopReason | `string` | Why the model stopped |
 | TokensUsed | `int` | Tokens consumed in this call |
+| InputTokens / OutputTokens / CachedInputTokens | `int` | Breakdown, where the provider reports it |
 
-Current implementation includes two LLM drivers:
+The `driver` field of a provider in `providers.yaml` selects the implementation:
 
-| Driver | VFS Path | CLI Command | Features |
-|--------|----------|-------------|----------|
-| `ClaudeCliDriver` | `/dev/llm/claude` | `claude -p` | Supports `--system-prompt`, `--max-turns` |
-| `CursorCliDriver` | `/dev/llm/cursor` | `agent --print` | System prompt concatenated into prompt, no `--max-turns` |
+| Type | `driver` values |
+|------|-----------------|
+| API | `openai` (and compatible endpoints), `openai-responses`, `anthropic`, `gemini` |
+| CLI | `claude-cli`, `cursor-cli`, `codex-cli`, `qwen-cli` |
 
-Adding a new LLM driver only requires implementing the `LLMDriver` interface and registering it with VFS. The kernel's Spawn resolves the LLM device path via `resolveLLMDevice()` based on the `--provider` CLI flag or agent.yaml `models.provider`. reasonStep interacts with the LLM through VFS Read/Write, without directly depending on specific driver implementations.
+CLI drivers start the external program, which runs its own agent loop with its own tools.
+
+Adding a new LLM driver only requires implementing the `LLMDriver` interface and creating it in `drivers/llm/factory.go`. Spawn chooses the device path in this order: `--provider`, `models.provider` in agent.yaml, the configured `default_provider`. reasonStep interacts with the LLM through VFS Read/Write, without directly depending on specific driver implementations. See [LLM Providers](/guide/llm-providers).
 
 ### 3.4 MCP Mount Mechanism
 
@@ -458,6 +472,7 @@ type MCPTransport interface {
     Call(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
     Close() error
     Ping(ctx context.Context) error
+    // plus status methods: Status, Alive, ToolCount, ResourceCount, ...
 }
 
 type TransportFactory func(config MCPConfig) (MCPTransport, error)
@@ -469,15 +484,16 @@ The interface is defined in the `vfs` package (not `drivers/mcp`) — this is a 
 
 Mount flow:
 1. `TransportFactory(config)` → create transport
-2. `transport.Connect(ctx)` → establish connection (500ms timeout)
+2. `transport.Connect(ctx)` → establish connection (5s timeout by default, configurable per server)
 3. `mcpFileFactory(transport)` → create VFSFileFactory
-4. `devReg.Register(path, factory)` → register in device registry
-5. Store mount record
+4. `devReg.RegisterWithDriver(path, factory, mount)` → register in device registry
 
-Unmount flow:
+Mounts are reference-counted: a resumed or forked process that uses the same path adds an owner with `Acquire`.
+
+Unmount flow (when the last owner releases the mount):
 1. Remove from mounts table
-2. `transport.Close()` → close connection
-3. `devReg.Unregister(path)` → remove from device registry
+2. `devReg.Unregister(path)` → remove from device registry
+3. `transport.Close()` → close connection
 
 **VFS Subpath Mapping:**
 
@@ -487,7 +503,7 @@ Subpaths under the mount point map to MCP protocol operations:
 |----------|---------------|---------------|----------------|
 | `/mnt/mcp/{mount}/` | — | Returns `["tools","resources"]` | — |
 | `/mnt/mcp/{mount}/tools` | `tools/list` | Returns tool list | — |
-| `/mnt/mcp/{mount}/tools/{name}` | `tools/call` | Returns last call result | Invokes tool call |
+| `/mnt/mcp/{mount}/tools/{name}` | `tools/call` | Returns the result of the call just written | Invokes tool call |
 | `/mnt/mcp/{mount}/resources` | `resources/list` | Returns resource list | — |
 | `/mnt/mcp/{mount}/resources/{uri}` | `resources/read` | Reads resource content | — |
 
@@ -498,7 +514,7 @@ An agent's `agent.yaml` can declare MCP dependencies. These are handled automati
 1. **Mount**: Iterate `agent.MCPConfigs`, execute `Mount("/mnt/mcp/{pid}-{serverName}", config)` for each MCP server
 2. **Whitelist injection**: Mount paths are automatically added to `proc.AllowedDevices`
 3. **Failure rollback**: If any MCP mount fails, already-mounted paths are rolled back, context is freed, and an error is returned
-4. **Auto-unmount**: `finishProcess` calls `Unmount` for each mount before terminating the process; unmount failures do not block process exit
+4. **Auto-unmount**: `finishProcess` releases each mount when the process ends; unmount failures do not block process exit
 
 ---
 
@@ -512,21 +528,27 @@ An agent's `agent.yaml` can declare MCP dependencies. These are handled automati
 type Context struct {
     ID           types.CtxID
     SystemPrompt string
+    Sections     *SectionRegistry // builds the system prompt when set
     Messages     []Message
-    MaxSize      int
-    mu           sync.RWMutex
+    MaxSize      int              // message limit, 0 = unlimited
+    TokenLimit   int              // token capacity used for compaction
+    // ...
 }
 
 type Message struct {
-    Role       Role   `json:"role"`
-    Content    string `json:"content"`
-    ToolCallID string `json:"tool_call_id,omitempty"`
+    Role            Role             `json:"role"`
+    Content         string           `json:"content"`
+    ToolCallID      string           `json:"tool_call_id,omitempty"`
+    IsError         bool             `json:"is_error,omitempty"`
+    ToolCalls       []ToolCall       `json:"tool_calls,omitempty"`
+    ReasoningBlocks []ReasoningBlock `json:"reasoning_blocks,omitempty"`
+    Reasoning       string           `json:"reasoning,omitempty"`
 }
 ```
 
 Role enum: `system`, `user`, `assistant`, `tool`.
 
-MaxSize limits the Messages slice length (number of messages). The current MVP does not limit individual message byte size.
+MaxSize limits the number of messages. It is unlimited by default; `ctx_size` in `agent.yaml` sets a limit. Capacity is managed by tokens instead: when the estimated usage reaches 80% of TokenLimit, the kernel compacts the conversation. TokenLimit is 9/10 of the model's `context_window` from `providers.yaml`, or 200,000 if that is not configured.
 
 ### 4.2 Manager Methods
 
@@ -536,16 +558,18 @@ MaxSize limits the Messages slice length (number of messages). The current MVP d
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| CtxAlloc | `(size int) (CtxID, error)` | Allocate context, size is message capacity |
-| CtxFree | `(cid CtxID) error` | Free context (reapProcess step 10) |
+| CtxAlloc | `(size int) (CtxID, error)` | Allocate context, size is the message limit (0 = unlimited) |
+| CtxFree | `(cid CtxID) error` | Free context (during reapProcess) |
 
 **Content Operations:**
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| SetSystemPrompt | `(cid, prompt) error` | Set/update system prompt |
+| SetSystemPrompt / SetSections | `(cid, ...) error` | Set the system prompt, as text or as sections |
 | AppendMessage | `(cid, role, content) error` | Append conversation message |
-| AppendToolResult | `(cid, toolCallID, content) error` | Append tool execution result |
+| AppendAssistantWithToolCalls | `(cid, content, reasoning, blocks, toolCalls) error` | Append an LLM response that calls tools |
+| AppendToolResult / AppendToolError | `(cid, toolCallID, content) error` | Append tool execution result or error |
+| Compact | `(cid, opts) (*CompactResult, error)` | Replace older history with a summary |
 | CtxWrite | `(cid, offset, data) error` | Low-level write (offset=0 append, >0 overwrite) |
 | CtxRead | `(cid, offset, length) ([]byte, error)` | Low-level read (JSON serialized) |
 
@@ -561,49 +585,38 @@ MaxSize limits the Messages slice length (number of messages). The current MVP d
 `BuildPrompt` returns a `PromptResult` containing `SystemPrompt` and `Messages` fields. reasonStep assembles these into an LLM request:
 
 1. **System prompt construction** (Spawn phase):
-   - `Agent.SystemPrompt()` = instructions.md content + all activated Skill bodies injected
-   - If SpawnOpts also provides SystemPrompt, concatenate: `opts.SystemPrompt + "\n\n" + agentPrompt`
-   - **`AGENTS.md` injection** — Spawn reads the nearest project-root `AGENTS.md` and injects it as a `project_doc` cached section, placed **after `agent_instructions` and before `memory`**. Lookup is nearest-wins, walking up from the working directory with the project root as the boundary. Only `AGENTS.md` is recognized (it never falls back to `CLAUDE.md`); content over 64 KiB is UTF-8-safe truncated. The snapshot is captured eagerly at spawn and frozen (not re-read on `specialize`) to protect prompt-cache hit rate. Disable per-agent with `project_doc: false` in `agent.yaml`. See [AGENTS.md injection](/guide/agents-and-skills). (`kernel/sections.go`, `internal/config/agentsmd.go`)
+   - The prompt is built from named sections: general rules, agent instructions (`instructions.md`, preceded by the spawn request's own system prompt if there is one), `AGENTS.md`, memory, environment information, loaded Skills and others
+   - Skill bodies are added when the request is sent; the Claude Code CLI receives them as files instead
+   - **`AGENTS.md` injection** — Spawn reads the nearest `AGENTS.md` up to the project root and injects it **after the agent instructions and before memory**. Only `AGENTS.md` is recognized (it never falls back to `CLAUDE.md`); content over 64 KiB is truncated. The file is read once at spawn, which protects the prompt-cache hit rate. Disable per-agent with `project_doc: false` in `agent.yaml`. See [AGENTS.md injection](/guide/agents-and-skills). (`kernel/sections.go`, `internal/config/agentsmd.go`)
 
 2. **Message history accumulation** (reasonStep loop):
    - Initial: AppendMessage(user, intent)
-   - Each LLM response: AppendMessage(assistant, resp.Content)
-   - Tool call results: AppendToolResult(toolPath, result)
+   - Each LLM response with tool calls: AppendAssistantWithToolCalls
+   - Tool call results: AppendToolResult(toolCallID, result)
 
 3. **Send to LLM**:
    - `BuildPrompt(cid)` → PromptResult (SystemPrompt + Messages snapshot)
-   - Serialize to `llmRequest{Intent, SystemPrompt, Model, Messages}`
+   - Serialize the request together with model, tools and other settings
    - Write to LLM VFS device
 
 ### 4.4 Token Budget Management
 
-Token budgets prevent a single process from over-consuming LLM resources.
+Two kinds of budget prevent a process from over-consuming LLM resources:
 
-**Budget source priority (highest to lowest):**
+| Budget | Limits | Configured with | When reached |
+|--------|--------|-----------------|--------------|
+| `context_budget` | Prompt size of a single step | `agent.yaml`, or a supervisor child in `init.yaml`; otherwise 9/10 of the model's `context_window` | The context is compacted once; if it is still too large, the process is suspended with `context_full` |
+| `max_tokens` / `max_cost` | Total tokens / USD of the process | `agent.yaml`; `max_tokens` also in `compose.yaml` | The process is suspended with `budget_exhausted` |
 
-1. `SpawnOpts.ContextBudget` (CLI `--budget` or Compose config)
-2. `AgentManifest.ContextBudget` (configured in agent.yaml)
-3. 0 (unlimited)
+A step that delivers the final answer is not cut off: exceeding a limit there only produces a warning. CLI providers report totals for a whole session, so `context_budget` does not apply to them.
 
-Negative budgets are normalized to 0 during Spawn.
-
-**Execution logic** (in the reasonStep loop):
-
-```
-After each LLM Read returns:
-    proc.TokensUsed += resp.TokensUsed
-
-    if budget > 0 && TokensUsed >= ContextBudget:
-        emitLog("Token budget exceeded: N/M")
-        emitEvent(action: "budget_exceeded")
-        finishProcess(ExitStatus{Code: 2, Reason: "budget_exceeded"})
-        return
-```
+A suspended process keeps its progress and can be continued with `rnix resume`.
 
 Exit code conventions:
 - **0** — Normal completion
-- **1** — Error (LLM failure, tool failure, timeout, etc.)
-- **2** — Budget exceeded (`budget_exceeded`)
+- **1** — Error (LLM failure, timeout, killed, etc.)
+- **2** — Suspended (e.g. `budget_exhausted`, `quota_exhausted`), or the maximum number of turns was reached
+- **3** — Suspended because the context is full (`context_full`)
 
 ### 4.5 Context and Process Lifecycle Binding
 
@@ -611,12 +624,11 @@ Context lifecycle is strictly bound to its owning process:
 
 | Process Event | Context Operation |
 |---------------|-------------------|
-| Spawn begins | `CtxAlloc(64)` allocates context |
+| Spawn begins | `CtxAlloc(0)` allocates context |
 | Spawn fails (MCP mount error, etc.) | `CtxFree(cid)` immediate release |
-| reasonStep loop | Continuous AppendMessage / BuildPrompt |
-| reapProcess step 10 | `CtxFree(cid)` final release |
-
-Threads and Coroutines share the parent process's context (via CtxID) and do not allocate independently. This means concurrent threads' AppendMessage calls to the same context are serialized by `Context.mu`, ensuring message order consistency.
+| reasonStep loop | Continuous append / BuildPrompt |
+| Suspended | Context is kept, and also saved in the checkpoint |
+| reapProcess | `CtxFree(cid)` final release |
 
 ---
 
@@ -624,29 +636,30 @@ Threads and Coroutines share the parent process's context (via CtxID) and do not
 
 ### 5.1 StepRecord
 
-Each `reasonStep` iteration is recorded as a `StepRecord`, capturing the complete execution data for debugging and analysis:
+Each `reasonStep` iteration is recorded as a step record, capturing the complete execution data for debugging and analysis. Main JSON fields:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| StepNumber | `int` | Sequential step counter |
-| Timestamp | `time.Time` | Step start time |
-| Messages | `[]Message` | LLM messages sent in this step |
-| TokensUsed | `int` | Tokens consumed in this step |
-| RawResponse | `string` | Full LLM response |
-| Action | `string` | Action type (tool_call, plan, spawn, complete, specialize, replan, text) |
-| Summary | `string` | Step summary |
-| ToolPath | `string` | VFS path (for tool_call actions) |
-| ToolInput | `string` | Tool input data |
-| ToolResult | `string` | Tool execution result |
-| ToolError | `string` | Tool error (if any) |
+| Field | Description |
+|-------|-------------|
+| `step` | Sequential step counter |
+| `timestamp` | Time since the process started |
+| `messages` / `message_count` | LLM messages sent in this step |
+| `raw_response` | LLM response |
+| `action` | Action type (`tool_call`, `plan`, `spawn`, `complete`, `specialize`, `replan`, `text`, `error`, …) |
+| `summary` | Step summary |
+| `tool_path`, `tool_input`, `tool_result`, `tool_error` | Tool call data |
+| `tool_calls` | All tool calls, if the step made any |
+| `input_tokens`, `output_tokens`, `cached_input_tokens`, `reasoning_tokens` | Token usage |
+| `stop_reason` | Why the model stopped |
 
 ### 5.2 StepWriter
 
-`StepWriter` persists `StepRecord` entries as NDJSON (one JSON object per line) to disk:
+`StepWriter` persists the records as NDJSON (one JSON object per line) to disk:
 
 ```
-.rnix/data/steps/<uuid>/steps.jsonl
+~/.local/share/rnix/projects/<project>/steps/<uuid>/steps.jsonl
 ```
+
+Files of finished processes are compressed to `.zst` after a day by default.
 
 The directory is keyed by process UUID, enabling cross-session access to historical step data even after the daemon restarts.
 
@@ -656,7 +669,7 @@ Two IPC methods expose step data:
 
 | Method | Type | Description |
 |--------|------|-------------|
-| `get_step_detail` | Request-Response | Retrieve a single step record by PID and step number |
+| `get_step_detail` | Request-Response | Retrieve a single step record by PID or UUID and step number |
 | `list_steps` | Request-Response | List all step summaries for a process |
 
 These methods power the Dashboard's history view and LLM conversation viewer.

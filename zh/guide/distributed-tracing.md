@@ -1,90 +1,122 @@
 # 分布式追踪
 
-Rnix 提供跨多智能体工作流的分布式因果追踪，支持根因分析和上下文内存分析。
+多个智能体协作时，追踪可以显示谁启动了谁、各自用了多久，以及时间和 token 花在哪里。
 
 ---
 
 ## Trace ID 与 Span
 
-每个 Compose 工作流会生成一个唯一的 **Trace ID**，通过 IPC 在智能体间自动传播，形成跨进程的因果链。
+每个从外部启动的进程都会获得一个 **Trace ID**，它的所有子进程共用这个 ID。一次 [compose](/zh/guide/compose) 运行的所有智能体属于同一个追踪。
 
-```
-Trace: abc-123
-├── Span: analyzer (PID 5)     [0ms - 3800ms]  tokens: 1450
-│   ├── Open /dev/llm/claude    [13ms - 14ms]
-│   ├── Write /dev/llm/claude   [14ms - 5214ms]  ← LLM call
-│   └── Read /dev/fs/main.go   [5216ms - 5218ms]
-├── Span: doc-gen (PID 6)      [3800ms - 8000ms] tokens: 1180
-│   └── ...
-└── Span: checker (PID 7)      [8000ms - 10500ms] tokens: 890
-```
+每个进程是追踪中的一个 **Span**。进程结束时保存以下信息：
 
-每个智能体记录 **Span**（起止时间、syscall 序列、token 消耗）。Span 通过父子关系形成追踪树。
+| 字段 | 说明 |
+|------|------|
+| `trace_id` | 追踪的 ID（32 位十六进制字符） |
+| `span_id` / `parent_span_id` | 当前 Span，以及启动它的 Span |
+| `pid`、`name` | 进程及其智能体名称 |
+| `start_time_ms`、`end_time_ms`、`duration_ms` | 运行的起止时间和时长 |
+| `syscall_count`、`tokens_used` | 工作量 |
+| `status` | `ok`、`error` 或 `timeout` |
 
 ---
 
 ## 查看追踪
 
-```bash
-$ rnix trace <trace-id>
-Trace abc-123: Code review workflow (10.5s, 3520 tokens)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Timeline:
-  [0.0s ─── 3.8s] analyzer (PID 5) ████████░░░░░░░
-  [3.8s ─── 8.0s] doc-gen  (PID 6)          ████████░░░
-  [8.0s ── 10.5s] checker  (PID 7)                   █████
+不带参数时，`rnix trace` 列出所有追踪：
 
-Token distribution:
-  analyzer: 1450 (41%)  doc-gen: 1180 (34%)  checker: 890 (25%)
 ```
+$ rnix trace
+TRACE ID                            SPANS    DURATION  ROOT
+──────────────────────────────────────────────────────────────────────
+4f1c2a9be07d4c5f8a3b6d2e91c07f54        3      10.50s  review-lead
+```
+
+带上 Trace ID，显示该追踪的 Span：
+
+```
+$ rnix trace 4f1c2a9be07d4c5f8a3b6d2e91c07f54
+Trace: 4f1c2a9be07d4c5f8a3b6d2e91c07f54  |  3 spans  |  10.50s  |  3520 tokens
+
+┌─ review-lead (PID 4)                   10.50s  1450 tok  ok
+├─ doc-gen (PID 6)                        4.20s  1180 tok  ok
+└─ checker (PID 7)                        4.50s  890 tok  ok
+```
+
+`--verbose` 额外显示 Span ID、syscall 数和开始时间，`--json` 输出供脚本使用的数据。
+
+追踪从磁盘读取（数据目录下的 `traces/<trace-id>/spans.jsonl`），不需要 daemon。在 [仪表盘](/zh/guide/dashboard#追踪面板) 中按 `7` 也可浏览。
 
 ---
 
 ## 瓶颈分析
 
-自动识别关键路径——即瓶颈节点：
+`rnix trace blame` 显示一次缓慢或昂贵的运行把时间和 token 花在了哪里：
 
-```bash
-$ rnix trace blame <trace-id>
-Root cause analysis for trace abc-123:
-  Slowest path: analyzer → doc-gen → checker (10.5s)
-  Bottleneck: analyzer (3.8s, 36% of total)
-    └── LLM call at step 2 (5.2s) ← Primary bottleneck
-  Highest token consumer: analyzer (1450 tokens, 41%)
-
-Recommendations:
-  - Consider using a faster model for analyzer (e.g., deepseek-flash)
-  - analyzer's context could be trimmed (cold segments: 23%)
 ```
+$ rnix trace blame 4f1c2a9be07d4c5f8a3b6d2e91c07f54
+Blame: 4f1c2a9be07d4c5f8a3b6d2e91c07f54  |  3 spans
+
+── Critical Path (60.0% of total) ──────────────────────
+→ review-lead (PID 4)                     10.50s   1450 tok
+→ checker (PID 7)                         4.50s   890 tok
+  Total: 6.30s / 10.50s
+
+── Duration Hotspots ───────────────────────────────────
+#1  review-lead (PID 4)               10.50s   100.0%
+#2  checker (PID 7)                   4.50s   42.9%
+#3  doc-gen (PID 6)                   4.20s   40.0%
+
+── Token Hotspots ──────────────────────────────────────
+#1  review-lead (PID 4)               1450 tok   41.2%
+#2  doc-gen (PID 6)                   1180 tok   33.5%
+#3  checker (PID 7)                   890 tok   25.3%
+```
+
+- **Critical Path（关键路径）** — 决定总时长的进程链。`Total` 只计算这条路径上的实际工作时间，不包含父进程单纯等待子进程的时间。加快路径之外的部分不会让整体更快。
+- **Duration Hotspots** 和 **Token Hotspots** — 耗时最长和用掉最多 token 的 Span。
+- **Error Chains（错误链）** — 有 Span 失败时出现，沿失败一直追到标有 `[ROOT CAUSE]` 的进程。
 
 ---
 
 ## 上下文内存分析器
 
-分析任意智能体的上下文使用情况，识别浪费并预测耗尽时间：
+以下两个命令查看单个进程的内部，需要 daemon。进程必须正在运行，或已结束但尚未被回收。
 
-```bash
-$ rnix ctx-profile <pid>
-Context analysis for PID 5 (code-analyst):
-  Total tokens: 4,567 / budget: 8,192 (56%)
+`rnix ctx-profile` 显示上下文由什么占用：
 
-  Breakdown by category:
-    System prompt:  1,245 tokens (27%) ████████░░
-    Skill bodies:     890 tokens (19%) ██████░░░░
-    Dialog history:   980 tokens (21%) ███████░░░
-    Tool results:   1,452 tokens (32%) █████████░
-
-  Activity classification:
-    Active (current step): 2,100 tokens
-    Warm (recent):         1,200 tokens
-    Cold (unreferenced):     800 tokens  ← optimization target
-    Leaked:                  467 tokens  ← unused but not freed
-
-  Growth prediction:
-    Current rate: ~450 tokens/step
-    Estimated exhaustion: step 8 of 10
-    ⚠ Warning: may exceed budget before completion
 ```
+$ rnix ctx-profile 5
+Ctx Profile: PID 5  |  CtxID 2  |  ~4039 tok / 8192 budget
+
+── Classification ─────────────────────────────────────
+Active              1777 tok   44.0%   5 msgs   ← referenced by current reasoning
+Warm                 951 tok   23.5%   6 msgs   ← recently used
+Cold                1311 tok   32.5%   9 msgs   ← not referenced
+Leaked                 0 tok    0.0%   0 msgs   ← stale, not released
+
+── Top Consumers ──────────────────────────────────────
+#1  tool:read             2331 tok   57.7%
+#2  system_prompt         1143 tok   28.3%
+#3  assistant              522 tok   12.9%
+#4  user                    43 tok    1.1%
+
+── Suggestions ────────────────────────────────────────
+• System prompt uses >25% of context; consider trimming
+• Tool results dominate context; consider more concise tool outputs
+```
+
+**Leaked** 统计不再使用但仍占用空间的大块旧工具结果。
+
+`rnix ctx-growth` 显示上下文如何逐步增长，并估算占满之前还剩多少步：
+
+```
+$ rnix ctx-growth 1
+Context Growth: PID 1  |  4567/8192 tok  |  55.7% used
+...
+```
+
+剩余不足 20% 时，输出中的告警变为 `WARNING`，不足 10% 时变为 `CRITICAL`。两个命令都支持 `--json`。
 
 ---
 
@@ -92,5 +124,5 @@ Context analysis for PID 5 (code-analyst):
 
 - [调试](/zh/guide/debugging) — strace 和 gdb 交互式调试
 - [时间旅行调试](/zh/guide/time-travel) — 录制与回放
-- [可视化仪表盘](/zh/guide/dashboard) — 图形化追踪时间线
+- [可视化仪表盘](/zh/guide/dashboard) — 交互式浏览追踪
 - [Token 经济](/zh/guide/token-economy) — 预算管理

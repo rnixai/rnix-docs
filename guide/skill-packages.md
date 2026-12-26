@@ -15,59 +15,37 @@ Rnix uses a **dual-scope × dual-namespace** four-path model per the agentskills
 | `~/.config/rnix/skills/` | user | native | User-global Rnix skills | 3 | `skill install <name> -g`; or no project + no flag |
 | `~/.agents/skills/` | user | agents | User-global cross-tool shared skills | 4 (lowest) | `skill install <name> -g --shared` |
 
-> **Legacy note**: `lib/skills/` is no longer scanned at runtime. Built-in skills shipped via `embed.FS` are extracted once by `rnix init` to `~/.config/rnix/skills/`.
+> The skills shipped with Rnix (`code-analysis`, `decompose`, `using-rnix`) are placed in `~/.config/rnix/skills/` by `rnix init`. After an upgrade the daemon updates them at startup, except those you have changed.
 
 ### Priority Rules
 
-- **Cross-scope**: `project > user` — agentskills.io spec mandates this. A project skill with the same name **completely replaces** the user skill. No field-level merging.
+- **Cross-scope**: `project > user`: a project skill with the same name **completely replaces** the user skill. No field-level merging.
 - **Same-scope**: `native > agents` — Rnix-native path (`~/.config/rnix/skills/`) takes precedence over cross-tool agents path (`~/.agents/skills/`).
 - **Shadow replace**: The winning copy fully replaces the shadowed copy. The shadowed copy is **not** shown in `skill list`; it appears only as a stderr warning.
 
-### Skill Resolution (ResolveSkillScopes)
+### Project Directory
 
-At runtime, `ResolveSkillScopes(cwd)` returns the ordered list of existing skill root directories. The default scan order is exactly the priority order above — four `os.Stat` calls on cwd and home. Non-existent paths are silently skipped.
-
-### Ancestor Traversal (Monorepo Support)
-
-By default, `rnix skill` only scans the current directory. In monorepo setups where you work in a subdirectory (e.g., `~/monorepo/packages/my-pkg/`) but skills live at the repo root (`~/monorepo/.rnix/skills/`), ancestor traversal is needed:
+`<projectDir>` is the nearest directory that contains `.rnix/`, searching upwards from the current directory. In a monorepo you can therefore work in a subdirectory and still use the skills at the root:
 
 ```
 ~/monorepo/
   .rnix/skills/
     code-analysis/SKILL.md
-  .git/
   packages/
-    my-pkg/         ← user runs rnix skill list here
+    my-pkg/         ← rnix skill list run here finds code-analysis
 ```
 
-- **Default behavior**: only scans `my-pkg/.rnix/skills/` + `my-pkg/.agents/skills/` — **won't find** code-analysis.
-- **With ancestor traversal**: walks up to `~/monorepo/`, finds `.rnix/skills/code-analysis/`, stops at `.git/` boundary.
-
-Ancestor traversal is currently available via Go API (no CLI flag yet):
-
-```go
-scopes := config.ResolveSkillScopes(cwd, config.WithAncestorTraversal(true))
-```
-
-**Walker behavior** (when enabled):
-
-| Property | Value |
-|----------|-------|
-| Max ancestor depth | 6 layers above cwd |
-| Max total stat calls | 2000 |
-| Stop conditions | `.git/` boundary, `$HOME` boundary, filesystem root |
-| Skipped directories | `.git/`, `node_modules/` (extensible via `WithSkipDirs`) |
-| Truncation | Warns on stderr, returns partial results |
+The search stops at your home directory. If a subdirectory has its own `.rnix/`, that one is the project and the root's skills are not used. Directories that do not exist are skipped.
 
 ---
 
 ## CLI Commands
 
-The skill subcommand family: `install`, `update`, `list`, `search`. The first three operate on the local four-path model; `search` only queries the remote registry.
+The skill subcommand family: `install`, `update`, `list`, `search`. The first three work on the four directories above; `search` only queries the remote registry.
 
 ### skill install
 
-`rnix skill install <name> [name...]` fetches from the community registry (default `https://registry.rnix.ai`) and extracts to writeScope. The writeScope is determined by `(global, shared)` flag combination:
+`rnix skill install <name> [name...]` fetches from the community registry (default `https://registry.rnix.ai`) and extracts to a directory that depends on the flags:
 
 | Condition | Target Path | Scope · Namespace |
 |-----------|-------------|-------------------|
@@ -78,7 +56,7 @@ The skill subcommand family: `install`, `update`, `list`, `search`. The first th
 | Not in `.rnix/` project, `--shared` | `~/.agents/skills/<name>/` | user · agents |
 | `-g --shared` (any cwd) | `~/.agents/skills/<name>/` | user · agents |
 
-The two flags are orthogonal: `-g` switches scope (project ↔ user), `--shared` switches namespace (native ↔ agents). Multiple args write to the **same** writeScope:
+The two flags are orthogonal: `-g` switches scope (project ↔ user), `--shared` switches namespace (native ↔ agents). Multiple skills go to the **same** directory:
 
 ```bash
 rnix skill install code-analysis                     # project/native or user/native
@@ -88,7 +66,7 @@ rnix skill install code-analysis pr-reviewer --force # overwrite existing
 rnix skill install code-analysis --json              # JSON output
 ```
 
-Install validation: strict `LoadMetadata` after extraction — if SKILL.md triggers lenient-warning conditions (e.g., name mismatch), the install rolls back even though the skill would be listable from disk.
+The package is unpacked and checked in a temporary directory first, so a broken package never replaces a working skill. A skill that is already installed is left alone unless you pass `--force`; files you added to its directory are kept.
 
 ### skill update
 
@@ -101,9 +79,10 @@ rnix skill update                            # all community skills across all s
 rnix skill update code-analysis --json       # JSON output
 ```
 
-- `rnix skill update foo` resolves foo's current scope via shadow resolution, updates, writes back to that scope.
+- `rnix skill update foo` updates the copy that wins in the priority order, in place.
+- When the registry has an older version than the installed one, the installed one is kept.
 - `rnix skill update` (no args) traverses **all** scopes, updating each community skill in place.
-- Builtin-source skills are excluded from bulk update (no registry version to check against).
+- Skills that did not come from the registry are not part of the bulk update.
 
 ### skill list
 
@@ -112,10 +91,10 @@ rnix skill update code-analysis --json       # JSON output
 | Column | Source | Description |
 |--------|--------|-------------|
 | `NAME` | SKILL.md frontmatter `name` | Skill identifier |
-| `VERSION` | `.registry.yaml` (semver or empty) | From winning scope |
-| `SOURCE` | `builtin` / `community` / empty | `builtin` = shipped with Rnix; `community` = installed from registry |
-| `SCOPE` | `project` / `user` | From winning `ScopePath.Scope` |
-| `NAMESPACE` | `native` / `agents` | From winning `ScopePath.Namespace` |
+| `VERSION` | `.registry.yaml` | Installed version, for registry skills |
+| `SOURCE` | `builtin` / `community` | `community` = installed from the registry; `builtin` = everything else, including skills you wrote yourself |
+| `SCOPE` | `project` / `user` | Scope of the winning copy |
+| `NAMESPACE` | `native` / `agents` | Namespace of the winning copy |
 | `DESCRIPTION` | SKILL.md frontmatter `description` | Truncated to 40 chars |
 
 ```bash
@@ -128,23 +107,20 @@ rnix skill list --quiet   # names only, one per line (for shell piping)
 
 `-g` and `-p` are mutually exclusive. Shadowed copies do **not** appear in the table — each name shows only its winning copy.
 
-**Empty list diagnostics**: when all four paths are empty or absent, the table header is rendered followed by a diagnostic block:
+When there are no skills at all, the scanned directories are listed:
 
 ```text
-[skill] NAME  VERSION  SOURCE  SCOPE  NAMESPACE  DESCRIPTION
 [skill] No skills found. Scanned paths:
-[skill]   - /home/decker/project/.rnix/skills (not-found)
-[skill]   - /home/decker/project/.agents/skills (existed-but-empty)
-[skill]   - /home/decker/.config/rnix/skills (existed-but-empty)
-[skill]   - /home/decker/.agents/skills (not-found)
+[skill]   - /home/user/project/.rnix/skills (not-found)
+[skill]   - /home/user/project/.agents/skills (existed-but-empty)
+[skill]   - /home/user/.config/rnix/skills (existed-but-empty)
+[skill]   - /home/user/.agents/skills (not-found)
 [skill] Tip: skill search <keyword> to discover more skills.
 ```
 
-Path statuses: `not-found` (stat failed or not a directory), `existed-but-empty` (directory exists but contains no skill subdirectories).
-
 ### skill search
 
-`rnix skill search [keyword]` queries the remote community registry only — no local four-path scanning:
+`rnix skill search [keyword]` queries the remote community registry only:
 
 ```bash
 rnix skill search code           # search keyword "code"
@@ -165,7 +141,7 @@ When the same skill name exists in multiple paths, shadow resolution applies:
 A winning copy **completely replaces** shadowed copies — no field merging. The shadowed copy is not shown in `skill list`; instead, a warning is emitted to stderr:
 
 ```text
-[skill] warning: shadowed skill "code-analysis": winner=/home/decker/project/.rnix/skills/code-analysis (project/native); shadowed=/home/decker/.config/rnix/skills/code-analysis (user/native)
+[skill] warning: shadowed skill "code-analysis": winner=/home/user/project/.rnix/skills/code-analysis (project/native); shadowed=/home/user/.config/rnix/skills/code-analysis (user/native)
 ```
 
 ### Multiple Shadow
@@ -177,10 +153,10 @@ JSON mode places shadow warnings in `diagnostics.warnings[]`:
 ```json
 {
   "skill_name": "code-analysis",
-  "winning_path": "/home/decker/project/.rnix/skills/code-analysis",
+  "winning_path": "/home/user/project/.rnix/skills/code-analysis",
   "winning_scope": "project",
   "winning_ns": "native",
-  "shadowed_path": "/home/decker/.config/rnix/skills/code-analysis",
+  "shadowed_path": "/home/user/.config/rnix/skills/code-analysis",
   "shadowed_scope": "user",
   "shadowed_ns": "native"
 }
@@ -195,19 +171,19 @@ Rnix loads SKILL.md with lenient validation per the agentskills.io spec. Two tie
 | Condition | Behavior | Diagnostic Channel |
 |-----------|----------|-------------------|
 | `name` mismatch with parent directory | **Warn but load** — cosmetic, content is usable | `diagnostics.lenient[]` |
-| `name` exceeds 64 chars | **Warn but load** (truncated display) | `diagnostics.lenient[]` |
-| `name` missing or empty | **Skip + log** — cannot identify skill | `diagnostics.skipped[]` |
-| `description` missing or empty | **Skip + log** — description is critical for LLM matching | `diagnostics.skipped[]` |
-| YAML frontmatter unparseable | **Skip + log** — no metadata available | `diagnostics.skipped[]` |
+| `name` exceeds 64 chars | **Warn but load** | `diagnostics.lenient[]` |
+| `name` missing or empty | **Skip** — cannot identify skill | `diagnostics.skipped[]` |
+| `description` missing or empty | **Skip** — the description is needed to pick the skill | `diagnostics.skipped[]` |
+| YAML frontmatter unparseable | **Skip** — no metadata available | `diagnostics.skipped[]` |
 
-**Warn-but-load**: skill appears in `skill list` and can be loaded by agents; only advisory in stderr/JSON.  
+**Warn-but-load**: skill appears in `skill list` and can be loaded by agents; the warning appears on stderr or in the JSON output.
 **Skip**: skill is completely hidden — not in list, not loadable by agents.
 
 ---
 
 ## Trust Check
 
-Project-scope skills (`.rnix/skills/` + `.agents/skills/`) come from the repository — a malicious repo could inject agent instructions via SKILL.md. Rnix implements a **warn-only** trust check:
+Project-scope skills (`.rnix/skills/` + `.agents/skills/`) come from the repository — a malicious repo could inject agent instructions via SKILL.md. The `rnix skill` commands therefore print a warning. It is **warn-only**, and starting an agent does not check it:
 
 | Scenario | Behavior |
 |----------|----------|
@@ -215,12 +191,12 @@ Project-scope skills (`.rnix/skills/` + `.agents/skills/`) come from the reposit
 | Trust marker absent | Trust warning on stderr (list/install/update); **skills still load** (warn-only, not blocking) |
 | CWD not in a `.rnix/` project (user scope only) | No trust check (user scope is always trusted) |
 
-The trust marker is a regular file at `<projectDir>/.rnix/state/trusted`. **Symlinks are rejected** — only `Mode().IsRegular()` files are accepted, preventing symlink-based bypass attacks.
+The trust marker is a regular file at `<projectDir>/.rnix/state/trusted`. **Symlinks are rejected**.
 
 ### Trust Warning Format
 
 ```
-[skill] warning: untrusted project "/home/decker/EchoMatrix": 2 skill root(s) will load — untrusted repo can inject agent instructions. Policy: warn-only (not blocking). To dismiss this warning, run: touch /home/decker/EchoMatrix/.rnix/state/trusted
+[skill] warning: untrusted project "/home/user/project": 2 skill root(s) will load — untrusted repo can inject agent instructions. Policy: warn-only (not blocking). To dismiss this warning, run: touch /home/user/project/.rnix/state/trusted (a future 'rnix trust <dir>' command is planned)
 ```
 
 ### Dismiss Options
@@ -229,22 +205,15 @@ The trust marker is a regular file at `<projectDir>/.rnix/state/trusted`. **Syml
 - **Commit to git**: add `.rnix/state/trusted` to the repo so all cloners are trusted
 - **Per-developer opt-in**: add `.rnix/state/trusted` to `.gitignore` so each developer must `touch` it themselves
 
-### Agents-Only Project Limitation
+### Projects Without .rnix/
 
-The trust marker path is anchored to `.rnix/state/trusted`. Pure agents-only projects (only `.agents/skills/`, no `.rnix/`) must manually create `.rnix/state/` + `touch trusted` to dismiss. A future `rnix trust <dir>` command will handle this uniformly.
+The marker always lives in `.rnix/state/`. In a repository that only has `.agents/skills/`, create that directory first: `mkdir -p .rnix/state && touch .rnix/state/trusted`.
 
 ---
 
 ## Cross-Tool Compatibility (agentskills.io)
 
-Skills in the `agents` namespace (`.agents/skills/` or `~/.agents/skills/`) follow the [agentskills.io](https://agentskills.io/) standard and are shared with the broader ecosystem:
-
-- **vercel-labs/skills** — the reference registry
-- **Cursor** — `.agents/skills/` namespace
-- **OpenCode** — `.agents/skills/` namespace
-- **Windsurf** — `.agents/skills/` namespace
-
-This means a skill installed to `.agents/skills/` via `rnix skill install --shared` is also visible to Cursor and other compatible tools — one install, multiple clients.
+Skills in the `agents` namespace (`.agents/skills/` or `~/.agents/skills/`) follow the [agentskills.io](https://agentskills.io/) standard and can be read by other tools that use the same directory, such as Cursor and OpenCode. A skill installed with `rnix skill install --shared` is therefore visible to them too — one install, multiple clients.
 
 ---
 
@@ -259,7 +228,7 @@ cat > .rnix/skills/my-custom-skill/SKILL.md << 'EOF'
 ---
 name: my-custom-skill
 description: "My custom analysis workflow"
-allowed-tools: /dev/fs /dev/shell
+allowed-tools: Read Glob Grep Bash
 metadata:
   version: "0.1.0"
 ---
@@ -270,13 +239,13 @@ metadata:
 When you need to perform custom analysis on Go source files.
 
 ## Workflow
-1. Read target files via /dev/fs
-2. Run go vet via /dev/shell
+1. Find and read the target files with Glob, Grep and Read
+2. Run go vet with Bash
 3. Compile findings into a report
 EOF
 ```
 
-The skill appears in `rnix skill list` with `SOURCE` empty (no registry metadata).
+The skill appears in `rnix skill list` with an empty `VERSION`, and agents can use it right away.
 
 ---
 
@@ -284,12 +253,12 @@ The skill appears in `rnix skill list` with `SOURCE` empty (no registry metadata
 
 When an agent is spawned, skills are loaded through the four-path resolution:
 
-1. Agent's `skills: [...]` list is read from `agent.yaml`
-2. `SkillLoader` resolves each name via `ResolveSkillScopes` → shadow priority order
-3. Winning copies are loaded (shadow warnings to stderr if applicable)
-4. `allowed-tools` from all loaded skills are **unioned** into the process's `AllowedDevices`
-5. Skill bodies are concatenated into the system prompt
-6. Trust check runs for project-scope skills (warns if untrusted, does not block)
+1. The `skills` list is read from `agent.yaml`. The default agent has none and picks skills that match the intent instead
+2. Each name is looked up in the four directories, in priority order; a name that cannot be found makes the spawn fail
+3. The `allowed-tools` of all listed skills, plus the agent's own `tools`, become the tools the process may use. Skills the default agent picked do not restrict it
+4. The skill bodies are added to the system prompt, followed by any matching `synergy` instructions
+
+See [Agents & Skills](/guide/agents-and-skills#allowed-tools-permission-model) for the permission rules.
 
 ---
 

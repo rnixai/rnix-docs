@@ -13,15 +13,15 @@
 
 ## 你将学到什么
 
-1. 如何用 `rnix strace` 实时追踪智能体的系统调用
-2. 如何从 SyscallEvent 中读取错误信息定位问题
+1. 如何用 `rnix strace` 查看智能体的系统调用
+2. 如何对照进程被允许做的事和实际做的事
 3. 常见错误码及其含义
 
 ---
 
 ## 步骤一：准备一个有 bug 的 Skill
 
-我们复用教程 1 的 `code-summarizer` Skill，但故意制造一个权限 bug：让 Skill 需要执行 Shell 命令（`wc -l` 统计行数、`md5sum` 计算校验和），却没有在 `allowed-tools` 中声明 `/dev/shell` 权限。
+我们新建一个带有权限 bug 的 Skill：它需要执行 Shell 命令（`wc -l` 统计行数、`md5sum` 计算校验和），但 `allowed-tools` 中没有列出所需的工具 `Bash`。
 
 ### 创建有 bug 的 Skill
 
@@ -32,7 +32,7 @@
 name: line-counter
 description: >
   统计代码文件的行数并计算校验和。需要文件系统和 Shell 访问。
-allowed-tools: /dev/fs
+allowed-tools: Read
 metadata:
   author: my-team
   version: "1.0"
@@ -43,27 +43,27 @@ metadata:
 
 ## 重要约束
 
-- 你**必须**通过 /dev/shell 执行命令来完成统计工作
+- 你**必须**使用 Bash 工具执行命令来完成统计工作
 - **禁止**通过读取文件内容手动计数或手动计算校验和
 - 所有数据必须来自 shell 命令的实际输出
 
 ## 工作流程
 
-1. 通过 /dev/fs 读取用户指定的文件，确认其存在
-2. 通过 /dev/shell 执行 `wc -l` 命令统计行数
-3. 通过 /dev/shell 执行 `md5sum` 命令计算文件校验和
+1. 用 Read 读取用户指定的文件，确认其存在
+2. 用 Bash 执行 `wc -l` 命令统计行数
+3. 用 Bash 执行 `md5sum` 命令计算文件校验和
 4. 输出文件名、行数和 MD5 校验和
 
 ## 工具使用指南
 
-### /dev/fs — 文件系统访问
+### Read
 用于确认目标文件存在。
 
-### /dev/shell — Shell 命令执行
+### Bash
 用于运行 `wc -l` 统计行数，运行 `md5sum` 计算校验和。
 ```
 
-注意看 bug 在哪里：Skill body 中声明了需要 `/dev/shell`，但 frontmatter 的 `allowed-tools` **只有** `/dev/fs`，缺少了 `/dev/shell`。由于 MD5 校验和无法通过读取文件内容手动计算，智能体必然需要调用 `/dev/shell`，从而触发这个权限 bug。
+注意看 bug 在哪里：Skill 正文要求使用 `Bash`，但 `allowed-tools` **只有** `Read`。MD5 校验和只能通过执行命令得到，因此智能体无法绕过这个 bug。
 
 ### 创建引用该 Skill 的 Agent
 
@@ -102,89 +102,69 @@ skills:
 rnix -i "统计 src/server.go 的行数" --agent=counter
 ```
 
-你会看到智能体尝试执行但报错退出：
+智能体会结束运行，但没有给出行数和校验和，回答中会用自己的话说明无法执行命令。最后一行甚至可能显示成功：
 
 ```
-PID 2 | counter | running
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-错误: [PERMISSION] PID 2 Open /dev/shell: permission denied (device not in allowed-tools)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID 2 | failed | 1 | 1.5s | 320 tokens
+[kernel] PID 2 exited(0) | deepseek/deepseek-flash | tokens: ... | elapsed: ...
 ```
 
-智能体因为权限不足而失败了。但错误信息可能不够详细——让我们用 `strace` 深入定位。
+在 Rnix 看来并没有出错：智能体用现有的工具做了能做的事。下面用 `strace` 找出为什么其中没有 `Bash`。
 
 ---
 
 ## 步骤二：使用 rnix strace 定位问题
 
-`rnix strace` 追踪进程的每一个系统调用，就像 Unix 的 `strace` 追踪系统调用一样。
+`rnix strace` 显示进程的每一次系统调用，就像 Unix 的 `strace` 一样。进程运行中和结束后都可以使用，因此不必重新运行智能体。
 
-### 启动 strace
+### 追踪进程
 
-在一个终端启动智能体：
-
-```bash
-rnix -i "统计 src/server.go 的行数" --agent=counter
-```
-
-在另一个终端追踪该进程（假设 PID 为 3）：
+使用输出最后一行中的 PID（这里是 2）：
 
 ```bash
-rnix strace 3
+rnix strace 2
 ```
 
 ### 分析 strace 输出
 
+关键的几行如下，有删节（你的 PID、时间和大小会不同）：
+
 ```
-[  0.001s] Spawn(agent="counter", intent="统计 src/server.go 的行数") → 3    1ms
-[  0.002s] CtxAlloc() → 2    0µs
-[  0.003s] Open(flags=1, path="/lib/skills/line-counter/SKILL.md") → 3    0µs
-[  0.003s] Read(fd=3, length=1048576) → 645    0µs
-[  0.004s] Close(fd=3) → <nil>    0µs
-[  0.005s] Open(flags=2, path="/dev/llm/deepseek") → 4    0µs  ← LLM 调用
-[  0.005s] Write(fd=4, size=890) → <nil>    1.20s  ← 慢操作
-[  0.006s] Read(fd=4, length=1048576) → 512    2ms
-[  0.006s] Close(fd=4) → <nil>    0µs
-[  0.007s] Open(flags=1, path="/dev/fs") → 5    0µs
-[  0.007s] Read(fd=5, length=1048576) → 2048    1ms
-[  0.008s] Close(fd=5) → <nil>    0µs
-[ERR] [  0.009s] Open(flags=2, path="/dev/shell") → err([PERMISSION] PID 3 Open /dev/shell: permission denied)    0µs
+[strace] attached to PID 2
+[  0.001s] Spawn(agent="counter", allowed_devices=[/dev/fs], intent="统计 src/server.go 的行数", skills=[line-counter]) → 2    ...
+...
+[  2.310s] Open(flags=0, path="/dev/fs/src/server.go") → 4    ...
+[  2.311s] Read(...) → ...
+[  2.311s] Close(fd=4) → <nil>    ...
+...
+[strace] detached from PID 2 (process exited)
 ```
 
 ### 解读关键信息
 
-最后一行是关键——带有 `[ERR]` 前缀的红色错误行：
+有两点值得注意：
+
+| 现象 | 含义 |
+|------|------|
+| `Spawn` 行中的 `allowed_devices=[/dev/fs]` | 进程只能使用文件系统，缺少 `Bash` 工具对应的设备 `/dev/shell` |
+| 没有任何对 `/dev/shell` 的 `Open` | 智能体从未执行过命令 |
+
+诊断结论很清楚：**Skill 的 `allowed-tools` 中没有 `Bash`，因此 Rnix 没有把它提供给智能体。**
+
+有时模型会调用没有提供给它的工具。Rnix 会拒绝该调用，并在追踪中显示为错误：红色，或在不支持颜色时标有 `[ERR]`：
 
 ```
-[ERR] [  0.009s] Open(flags=2, path="/dev/shell") → err([PERMISSION] PID 3 Open /dev/shell: permission denied)    0µs
+[ERR] [  4.120s] ReasonStep(action="permission_denied", step=2, tool="Bash") → err(error: unknown tool Bash)    ...
 ```
 
-从这一行可以提取以下信息：
+### 读懂一行追踪输出
 
-| 字段 | 值 | 含义 |
-|------|-----|------|
-| Syscall | `Open` | 尝试打开设备 |
-| path | `/dev/shell` | 目标 VFS 设备路径 |
-| PID | `3` | 出错的进程 |
-| 错误码 | `PERMISSION` | 权限不足 |
-| 错误描述 | `permission denied` | 设备未在 allowed-tools 中声明 |
+每一行包含：
 
-现在定位清楚了：**智能体尝试打开 `/dev/shell` 设备，但 Skill 的 `allowed-tools` 中没有包含这个路径，所以内核拒绝了访问。**
-
-### SyscallEvent 结构
-
-每条 strace 输出对应一个 `SyscallEvent`，包含：
-
-- **Timestamp** — 相对进程启动的时间戳
-- **Syscall** — 系统调用名称（Open/Read/Write/Close/Spawn 等）
-- **PID** — 进程 ID
-- **Args** — 调用参数（path、fd、flags 等）
-- **Result** — 返回值
-- **Err** — 错误信息（nil 表示成功）
-- **Duration** — 调用耗时
-
-错误行额外标注 `[ERR]` 前缀（终端中显示为红色），方便一眼定位问题。
+- **时间戳** — 从进程启动算起的时间
+- **Syscall** — 系统调用名，如 Spawn、Open、Read、Write 或 Close
+- **参数** — 如 path、fd 和 flags
+- **结果** — `→` 之后的返回值，失败时为 `err(...)`
+- **耗时** — 调用所用的时间
 
 ---
 
@@ -192,16 +172,16 @@ rnix strace 3
 
 ### 修复
 
-问题很明确：`SKILL.md` 的 `allowed-tools` 缺少 `/dev/shell`。修改 `.rnix/skills/line-counter/SKILL.md` 的 frontmatter：
+在 `.rnix/skills/line-counter/SKILL.md` 的 `allowed-tools` 中加入 `Bash`。
 
-修复前：
+修改前：
 ```yaml
-allowed-tools: /dev/fs
+allowed-tools: Read
 ```
 
-修复后：
+修改后：
 ```yaml
-allowed-tools: /dev/fs /dev/shell
+allowed-tools: Read Bash
 ```
 
 ### 重新运行
@@ -210,49 +190,25 @@ allowed-tools: /dev/fs /dev/shell
 rnix -i "统计 src/server.go 的行数" --agent=counter
 ```
 
-这次应该正常完成：
-
-```
-PID 4 | counter | running
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-src/server.go: 23 行
-MD5: d41d8cd98f00b204e9800998ecf8427e
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID 4 | completed | 0 | 2.5s | 520 tokens
-```
+这次的回答包含行数（24）和 MD5 校验和。
 
 ### 用 strace 确认修复
 
-再次用 strace 追踪确认所有 syscall 正常：
-
 ```bash
-rnix strace 4
+rnix strace 3
 ```
 
 ```
-[  0.001s] Spawn(agent="counter", intent="统计 src/server.go 的行数") → 4    1ms
-[  0.002s] CtxAlloc() → 3    0µs
-[  0.003s] Open(flags=1, path="/lib/skills/line-counter/SKILL.md") → 3    0µs
-[  0.003s] Read(fd=3, length=1048576) → 820    0µs
-[  0.004s] Close(fd=3) → <nil>    0µs
-[  0.005s] Open(flags=2, path="/dev/llm/deepseek") → 4    0µs  ← LLM 调用
-[  0.005s] Write(fd=4, size=980) → <nil>    1.80s  ← 慢操作
-[  0.006s] Read(fd=4, length=1048576) → 480    2ms
-[  0.006s] Close(fd=4) → <nil>    0µs
-[  0.007s] Open(flags=1, path="/dev/fs") → 5    0µs
-[  0.007s] Read(fd=5, length=1048576) → 2048    1ms
-[  0.008s] Close(fd=5) → <nil>    0µs
-[  0.009s] Open(flags=2, path="/dev/shell") → 6    0µs      ← wc -l
-[  0.009s] Write(fd=6, size=56) → <nil>    50ms
-[  0.010s] Read(fd=6, length=1048576) → 24    0µs
-[  0.010s] Close(fd=6) → <nil>    0µs
-[  0.011s] Open(flags=2, path="/dev/shell") → 7    0µs      ← md5sum
-[  0.011s] Write(fd=7, size=64) → <nil>    30ms
-[  0.012s] Read(fd=7, length=1048576) → 48    0µs
-[  0.012s] Close(fd=7) → <nil>    0µs
+[  0.001s] Spawn(agent="counter", allowed_devices=[/dev/fs /dev/shell], intent="统计 src/server.go 的行数", skills=[line-counter]) → 3    ...
+...
+[  4.205s] Open(flags=2, path="/dev/shell") → 4    ...
+[  4.212s] Write(fd=4, size=...) → <nil>    ...
+[  4.212s] Read(...) → ...
+[  4.212s] Close(fd=4) → <nil>    ...
+...
 ```
 
-这次没有 `[ERR]` 行了——所有 syscall 都成功执行，包括两次 `/dev/shell` 的 Open/Write/Read/Close（分别用于 `wc -l` 和 `md5sum`）。
+`/dev/shell` 现在已被允许，智能体用它执行了命令。
 
 ---
 
@@ -261,18 +217,19 @@ rnix strace 4
 ### rnix ps — 查看进程状态
 
 ```bash
-rnix ps
+rnix ps       # 活跃的进程
+rnix ps -a    # 包括已结束的进程
 ```
 
-快速查看所有进程的当前状态（running/zombie/dead）和基本信息。用于确认进程是否还在运行或已经结束。
+显示每个进程的 PID、状态、Skill、token 和时间。
 
 ### rnix log — 查看分类日志
 
 ```bash
-rnix log
+rnix log <pid>
 ```
 
-查看智能体的推理日志，按类别分组。比 strace 更高层——strace 追踪的是 syscall 层面的操作，log 展示的是推理过程的逻辑记录。
+跟踪运行中智能体的推理过程，分为思考、工具和输出三类。`strace` 显示单个操作，`log` 显示智能体在想什么。
 
 ### rnix top — 实时监控
 
@@ -280,27 +237,27 @@ rnix log
 rnix top
 ```
 
-TUI 界面实时监控所有进程的状态、Token 消耗和资源使用。详见 [教程 3](/tutorials/composing-multi-agent-workflow)。
+实时显示所有进程的状态和 token 用量。按 `Enter` 可打开选中进程的 [仪表盘](/zh/guide/dashboard)。
 
 ### 常见错误码
 
 | 错误码 | 含义 | 常见原因 |
 |--------|------|---------|
-| `PERMISSION` | 权限不足 | Skill 的 allowed-tools 未包含目标设备 |
-| `NOT_FOUND` | 资源不存在 | 文件路径错误、进程已退出、设备未注册 |
-| `TIMEOUT` | 操作超时 | LLM 响应超时、外部命令执行超时 |
-| `DRIVER` | 驱动错误 | LLM CLI 返回错误、Shell 命令执行失败 |
-| `INTERNAL` | 内部错误 | 内核 bug、非法状态转移 |
+| `PERMISSION` | 不允许 | Skill 的 `allowed-tools` 未包含该设备，或路径在项目之外 |
+| `NOT_FOUND` | 未找到 | 文件路径错误、进程已不存在 |
+| `TIMEOUT` | 耗时过长 | LLM 响应或外部命令太慢 |
+| `DRIVER` | 驱动错误 | LLM 提供商或工具返回错误 |
+| `INTERNAL` | 内部错误 | Rnix 内部的意外故障 |
 
 ---
 
 ## 下一步
 
-- [教程 3：组合多智能体工作流](/tutorials/composing-multi-agent-workflow) — 学习用 Compose 和管道编排多个智能体协作
-- [教程 1：编写第一个 Skill](/tutorials/writing-first-skill) — 回顾 Skill 和 Agent 的创建流程
+- [教程 3：组合多智能体工作流](/zh/tutorials/composing-multi-agent-workflow) — 学习用 Compose 和管道编排多个智能体协作
+- [教程 1：编写第一个 Skill](/zh/tutorials/writing-first-skill) — 回顾 Skill 和 Agent 的创建流程
 
 ## 相关文档
 
-- [核心概念：系统调用](/guide/concepts) — Syscall 和 SyscallEvent 的概念模型
-- [参考手册：rnix strace](/reference/) — strace 命令的完整参数和输出格式
-- [参考手册：SyscallError](/reference/) — 错误码枚举和 SyscallError 结构
+- [核心概念：系统调用](/zh/guide/concepts) — 进程、设备与 syscall
+- [参考手册：rnix strace](/zh/reference/cli) — 该命令的全部选项
+- [参考手册：错误处理](/zh/reference/errors) — 全部错误码

@@ -29,7 +29,8 @@ features:
   - icon: "\uD83D\uDD0D"
     title: Deep Debugging
     details: strace, gdb-style debugger, time-travel replay, distributed tracing, and TUI dashboard.
-  - icon: "\uD83D\u6DCD\uFE0F"
+  - icon: "📖"
     title: More in the Guide
+    details: Compose and AgentShell, token economy and security, MCP integration, and more.
     link: /guide/quick-start
 ---

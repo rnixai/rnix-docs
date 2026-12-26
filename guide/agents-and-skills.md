@@ -17,60 +17,64 @@ agents/code-analyst/
 ### agent.yaml
 
 ```yaml
-name: code-analyst
-description: "Code quality analysis agent"
-planning: true              # true (default) or false
+name: security-reviewer
+description: "Reviews source code for security problems"
 models:
-  provider: deepseek        # deepseek, claude, cursor, ollama, groq, etc.
+  provider: deepseek        # a provider name from providers.yaml
   preferred: deepseek-flash
   fallback: deepseek-v4-pro
 skills:
-  - code-analysis
-  - security-scan
+  - code-analysis           # must exist in one of the skill directories
 mcp:
-  servers:
-    github:
-      command: "npx"
-      args: ["-y", "@anthropic/mcp-github"]
-      env:
-        GITHUB_TOKEN: "${GITHUB_TOKEN}"
+  - github                  # a server defined in mcp.yaml
+max_steps: 50
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `name` | string | Unique identifier |
+| `name` | string | Unique identifier (required) |
 | `description` | string | Human-readable description |
+| `models.provider` | string | LLM provider name; empty = the default provider |
+| `models.preferred` | string | Preferred model; empty = the provider's default model |
+| `models.fallback` | string | Model to use when the preferred one fails |
+| `models.fallback_provider` | string | Provider of the fallback model; empty = the same provider |
+| `models.reasoning_effort` | string | Reasoning effort, passed to the provider unchanged |
+| `skills` | []string | Skills to load; a skill that cannot be found makes loading fail |
+| `tools` | []string | Additional tools the agent may use, on top of its skills' `allowed-tools` |
+| `mcp` | []string | Names of MCP servers defined in `mcp.yaml` |
+| `context_budget` | int | Token limit for the prompt of a single step; empty = 90% of the model's context window |
+| `max_steps` | int | Maximum reasoning steps (0 = no limit) |
+| `max_tokens` / `max_cost` | int / float | Token and cost (USD) budget of the whole process (0 = no limit) |
 | `planning` | bool | Planning capability: `true` (default) or `false` |
-| `project_doc` | bool | Inject project-root `AGENTS.md` into the system prompt: `true` (default) or `false` to disable |
-| `models.provider` | string | LLM provider name |
-| `models.preferred` | string | Preferred model |
-| `models.fallback` | string | Fallback model/provider |
-| `context_budget` | int | Max token budget (0 = unlimited) |
-| `skills` | []string | Skill references |
-| `mcp.servers` | map | MCP server dependencies |
+| `project_doc` | bool | Inject the project's `AGENTS.md` into the system prompt: `true` (default) or `false` |
+
+The [reference](/reference/agents-skills) lists every field.
+
+A project agent with the same name as a global one is merged over it field by field, so `.rnix/agents/<name>/agent.yaml` only needs the fields you want to change.
+
+The built-in agents are `code-analyst`, `orchestrator`, `playwright-demo` and `stem`, the default used when you give no `--agent`.
 
 ### instructions.md
 
-Plain Markdown file with the agent's role definition, injected as part of the LLM system prompt.
+Plain Markdown file with the agent's role definition, injected as part of the LLM system prompt. It is required: an agent directory without it does not load.
 
 ### AGENTS.md Injection
 
-At spawn, Rnix also reads the nearest project-root `AGENTS.md` and injects it as a `project_doc` cached section of the system prompt, positioned **after `agent_instructions` and before `memory`**. This aligns with the cross-tool AGENTS.md convention.
+At spawn, Rnix also reads `AGENTS.md` from the project root and adds it to the system prompt, **after the agent's instructions and before the memory section**. This follows the cross-tool AGENTS.md convention.
 
-- **Nearest-wins lookup** — walks up from the working directory, with the project root as the boundary (never escapes the project).
 - **Only `AGENTS.md`** is recognized — it never falls back to reading `CLAUDE.md`.
-- **64 KiB cap** — larger files are UTF-8-safe truncated with a trailing marker.
-- **Eager frozen snapshot** — read once at spawn and not re-read on `specialize` (which invalidates and rebuilds the prompt), protecting prompt-cache hit rate.
-- **Opt-out** — set `project_doc: false` in `agent.yaml` (default is enabled). Direct spawns without an agent default to enabled.
-- **Graceful degradation** — no `AGENTS.md`, a read failure, or a process without project context yields an empty section; the spawn completes normally without error.
+- **64 KiB cap** — larger files are truncated, with a marker at the end.
+- **Read once at spawn** — later changes to the file do not affect a running process, which keeps the provider's prompt cache valid.
+- **Opt-out** — set `project_doc: false` in `agent.yaml` (enabled by default).
+- **Optional** — without an `AGENTS.md`, or when it cannot be read, the section is left out and the spawn goes on.
 
-The injected body is visible in `process-meta.json` under `system_prompt` as a `# Project Instructions (AGENTS.md)` block. Implemented in `kernel/sections.go` and `internal/config/agentsmd.go`; see [docs/agents-md-injection.md](https://github.com/rnixai/rnix/blob/main/docs/agents-md-injection.md) for the full behavior spec.
+The injected body is visible in `process-meta.json` under `system_prompt` as a `# Project Instructions (AGENTS.md)` block. See [docs/agents-md-injection.md](https://github.com/rnixai/rnix/blob/main/docs/agents-md-injection.md) for the details.
 
 ---
 
 ## Skill Definition
 
-Skills follow the [agentskills.io](https://agentskills.io/) standard — YAML frontmatter + Markdown body in `SKILL.md`. Rnix resolves skills via `ResolveSkillScopes` through a four-path model (project/user × native/agents):
+Skills follow the [agentskills.io](https://agentskills.io/) standard — YAML frontmatter + Markdown body in `SKILL.md`. Rnix looks for a skill in four places (project/user × native/agents):
 
 | Priority | Path | Scope | Namespace |
 |----------|------|-------|-----------|
@@ -79,9 +83,9 @@ Skills follow the [agentskills.io](https://agentskills.io/) standard — YAML fr
 | 3 | `~/.config/rnix/skills/<name>/SKILL.md` | user | native |
 | 4 (lowest) | `~/.agents/skills/<name>/SKILL.md` | user | agents |
 
-Resolution rules: `project > user` (cross-scope), `native > agents` (same-scope). The winning copy **completely replaces** all shadowed copies — no field merging. Shadowed copies trigger stderr warnings but are not visible in `skill list`.
+Resolution rules: `project > user` (cross-scope), `native > agents` (same-scope). The winning copy **completely replaces** all shadowed copies — no field merging. The `rnix skill` commands print a warning about shadowed copies on stderr; they do not appear in `skill list`.
 
-Runtime loading uses `SkillLoader` which walks these paths in priority order via `ResolveSkillScopes(cwd)`. Only existing directories are returned; non-existent paths are silently skipped.
+`<project>` is the nearest directory with a `.rnix/` directory, searching upwards from where you run the command. A skill is found by its **directory name**, so keep it equal to `name`.
 
 ### SKILL.md Format
 
@@ -96,7 +100,7 @@ metadata:
   author: rnix
   version: "1.0"
 synergy:
-  - with: security-scan
+  - with: security-scan      # another skill, by name
     instruction: |
       When combined with security-scan, correlate code quality
       issues with security implications.
@@ -115,27 +119,32 @@ Use this skill when asked to review, analyze, or audit code.
 
 | Frontmatter Field | Type | Description |
 |-------------------|------|-------------|
-| `name` | string | Unique identifier |
-| `description` | string | Short description (~100 tokens) |
-| `allowed-tools` | string | Space-separated semantic tool names (Claude Code canonical form, e.g. `Read Write Bash`) |
-| `metadata` | map | Arbitrary key-value pairs |
-| `synergy` | map | Synergy declarations for Skill combinations |
+| `name` | string | Unique identifier (required) |
+| `description` | string | What the skill does and when to use it (required). The default agent picks skills by the words in `name` and `description` |
+| `allowed-tools` | string or list | Tool names, separated by spaces or commas, or a YAML list (e.g. `Read Write Bash`) |
+| `metadata` | map | Arbitrary key-value pairs; Rnix does not use them |
+| `synergy` | list | Entries of `with` (another skill) and `instruction`; the instruction is added to the system prompt when both skills are loaded |
+| `search_hint` | string | Extra keywords for `ToolSearch` |
 
 ### allowed-tools (Permission Model)
 
-The `allowed-tools` field is the core security boundary. Since Epic 54 / Decision 45, it lists **semantic tool names** (PascalCase, the Claude Code canonical form) rather than VFS device paths. Enforcement is **tool-level**: an agent can only invoke the tools listed across its loaded skills, and grants are per-tool (e.g. `Read` does not authorize `Write`). This is implemented via `proc.AllowedTools` in `kernel/process.go`.
+`allowed-tools` lists tool names such as `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `WebFetch` and `WebSearch`. An agent can only use the tools listed by its skills and by its own `tools` field, and each tool is granted separately: `Read` does not authorize `Write`.
 
 ```
-Agent loads: [code-analysis, security-scan]
-  code-analysis: Read Grep Bash
-  security-scan: Read
-  → AllowedTools = [Read, Grep, Bash]  (union)
+Agent loads: [skill-a, skill-b]
+  skill-a: Read Grep Bash
+  skill-b: Read
+  → allowed tools = [Bash, Grep, Read]  (union)
 ```
 
-Empty `allowed-tools` means no restrictions (all tools accessible).
+- If neither the skills nor `tools` declare anything, the agent is not restricted.
+- Unknown names are ignored. If tools are declared but **none** of them is recognized, the spawn fails. Patterns such as `Bash(git:*)` are not supported.
+- A child process never gets more than its parent has. `--tools` and the `tools` field of a Compose node narrow the set further.
+- Skills that the default agent picks by itself only add instructions; they do not restrict its tools. Loading a skill with the `Skill` tool does: an unrestricted process is then limited to the tools that skill declares.
+- CLI providers (`claude`, `cursor`, …) run their own tools and are not bound by this list.
 
-::: tip Backward compatibility
-The legacy device-path form (`/dev/fs /dev/shell`) is still accepted and normalized for older skills, but new skills should use semantic tool names.
+::: tip Device paths
+The device-path form (`/dev/fs /dev/shell`) is still accepted: a path stands for all tools of that device, so `/dev/fs` means `Read Write Edit Glob Grep`. Use tool names in new skills.
 :::
 
 ---
@@ -164,12 +173,14 @@ The legacy device-path form (`/dev/fs /dev/shell`) is still accepted and normali
 
 ### Progressive Loading
 
-Skills are loaded in two phases for efficiency:
+A skill's full text only takes up context once it is needed:
 
-| Phase | Method | Tokens | What's Loaded |
-|-------|--------|--------|---------------|
-| Discovery | `LoadMetadata` | ~100 | Name, description, permissions only |
-| Activation | `LoadFull` | < 5000 | Full frontmatter + Markdown body |
+| Phase | What's Loaded |
+|-------|---------------|
+| Discovery | Name, description and tool names |
+| Activation | The whole Markdown body, added to the system prompt |
+
+Skills listed under `skills` are activated at spawn. Skills listed under `deferred_skills` are only announced; the agent finds them with `ToolSearch` and loads them with the `Skill` tool while it runs.
 
 ---
 
@@ -178,7 +189,7 @@ Skills are loaded in two phases for efficiency:
 Install, search, update, and list Skills from the community registry with multi-scope support:
 
 ```bash
-# Install: writeScope determined by (global, shared) flag combination
+# Install: the flags decide where the skill goes
 $ rnix skill install code-analysis          # project/native (in .rnix/ project)
 $ rnix skill install code-analysis -g       # user/native (~/.config/rnix/skills/)
 $ rnix skill install code-analysis --shared # agents namespace (.agents/skills/)
@@ -202,10 +213,10 @@ Key behaviors:
 - `-g` and `-p` are **mutually exclusive** on `skill list`
 - Update preserves the skill's origin scope (does not migrate across scopes)
 - Shadowed skills appear only as stderr warnings, never in `skill list`
-- Builtin skills (shipped with Rnix) are excluded from bulk `skill update`
-- `skill search` only queries the remote registry — no local four-path scanning
+- Bulk `skill update` only covers skills installed from the registry
+- `skill search` only queries the remote registry
 
-See [Skill Packages](/guide/skill-packages) for the complete reference: ancestor traversal, trust check, lenient validation, cross-tool compatibility, and JSON diagnostics.
+See [Skill Packages](/guide/skill-packages) for the complete reference: directories, trust check, lenient validation, cross-tool compatibility, and JSON diagnostics.
 
 ---
 
@@ -215,4 +226,4 @@ See [Skill Packages](/guide/skill-packages) for the complete reference: ancestor
 - [Token Economy](/guide/token-economy) — Reputation and synergy
 - [Autonomous Agents](/guide/autonomous-agents) — Unified reasoning and stem cell
 - [MCP Integration](/guide/mcp-integration) — MCP server configuration
-- [Reference Manual](/reference/) — Complete agent.yaml and SKILL.md field reference
+- [Agents & Skills Reference](/reference/agents-skills) — Complete agent.yaml and SKILL.md field reference

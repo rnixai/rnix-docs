@@ -1,90 +1,122 @@
 # Distributed Tracing
 
-Rnix provides distributed causal tracing across multi-agent workflows, with root cause analysis and context memory profiling.
+When several agents work together, traces show who started whom, how long each one took, and where the time and tokens went.
 
 ---
 
 ## Trace ID and Spans
 
-Each Compose workflow generates a unique **Trace ID** that propagates automatically through IPC between agents, forming a cross-process causal chain.
+Every process started from outside gets a **trace ID**, and all its child processes share it. A [compose](/guide/compose) run has one trace for all its agents.
 
-```
-Trace: abc-123
-├── Span: analyzer (PID 5)     [0ms - 3800ms]  tokens: 1450
-│   ├── Open /dev/llm/claude    [13ms - 14ms]
-│   ├── Write /dev/llm/claude   [14ms - 5214ms]  ← LLM call
-│   └── Read /dev/fs/main.go   [5216ms - 5218ms]
-├── Span: doc-gen (PID 6)      [3800ms - 8000ms] tokens: 1180
-│   └── ...
-└── Span: checker (PID 7)      [8000ms - 10500ms] tokens: 890
-```
+Each process is one **span** in the trace. When the process ends, its span is stored with:
 
-Each agent records **Spans** (start/end time, syscall sequence, token consumption). Spans form a trace tree via parent-child relationships.
+| Field | Description |
+|-------|-------------|
+| `trace_id` | ID of the trace (32 hexadecimal characters) |
+| `span_id` / `parent_span_id` | This span and the one it was started from |
+| `pid`, `name` | Process and its agent name |
+| `start_time_ms`, `end_time_ms`, `duration_ms` | When it ran and for how long |
+| `syscall_count`, `tokens_used` | Work done |
+| `status` | `ok`, `error`, or `timeout` |
 
 ---
 
 ## Viewing Traces
 
-```bash
-$ rnix trace <trace-id>
-Trace abc-123: Code review workflow (10.5s, 3520 tokens)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Timeline:
-  [0.0s ─── 3.8s] analyzer (PID 5) ████████░░░░░░░
-  [3.8s ─── 8.0s] doc-gen  (PID 6)          ████████░░░
-  [8.0s ── 10.5s] checker  (PID 7)                   █████
+Without an argument, `rnix trace` lists the traces:
 
-Token distribution:
-  analyzer: 1450 (41%)  doc-gen: 1180 (34%)  checker: 890 (25%)
 ```
+$ rnix trace
+TRACE ID                            SPANS    DURATION  ROOT
+──────────────────────────────────────────────────────────────────────
+4f1c2a9be07d4c5f8a3b6d2e91c07f54        3      10.50s  review-lead
+```
+
+With a trace ID, it shows the spans of that trace:
+
+```
+$ rnix trace 4f1c2a9be07d4c5f8a3b6d2e91c07f54
+Trace: 4f1c2a9be07d4c5f8a3b6d2e91c07f54  |  3 spans  |  10.50s  |  3520 tokens
+
+┌─ review-lead (PID 4)                   10.50s  1450 tok  ok
+├─ doc-gen (PID 6)                        4.20s  1180 tok  ok
+└─ checker (PID 7)                        4.50s  890 tok  ok
+```
+
+`--verbose` adds the span IDs, the number of syscalls, and the start time. `--json` prints the data for scripts.
+
+Traces are read from disk (`traces/<trace-id>/spans.jsonl` in the data directory), so no daemon is needed. In the [dashboard](/guide/dashboard#trace-pane), press `7` to browse them.
 
 ---
 
 ## Blame Analysis
 
-Automatically identify the critical path — the bottleneck nodes:
+`rnix trace blame` shows what a slow or expensive run spent its time and tokens on:
 
-```bash
-$ rnix trace blame <trace-id>
-Root cause analysis for trace abc-123:
-  Slowest path: analyzer → doc-gen → checker (10.5s)
-  Bottleneck: analyzer (3.8s, 36% of total)
-    └── LLM call at step 2 (5.2s) ← Primary bottleneck
-  Highest token consumer: analyzer (1450 tokens, 41%)
-
-Recommendations:
-  - Consider using a faster model for analyzer (e.g., deepseek-flash)
-  - analyzer's context could be trimmed (cold segments: 23%)
 ```
+$ rnix trace blame 4f1c2a9be07d4c5f8a3b6d2e91c07f54
+Blame: 4f1c2a9be07d4c5f8a3b6d2e91c07f54  |  3 spans
+
+── Critical Path (60.0% of total) ──────────────────────
+→ review-lead (PID 4)                     10.50s   1450 tok
+→ checker (PID 7)                         4.50s   890 tok
+  Total: 6.30s / 10.50s
+
+── Duration Hotspots ───────────────────────────────────
+#1  review-lead (PID 4)               10.50s   100.0%
+#2  checker (PID 7)                   4.50s   42.9%
+#3  doc-gen (PID 6)                   4.20s   40.0%
+
+── Token Hotspots ──────────────────────────────────────
+#1  review-lead (PID 4)               1450 tok   41.2%
+#2  doc-gen (PID 6)                   1180 tok   33.5%
+#3  checker (PID 7)                   890 tok   25.3%
+```
+
+- **Critical Path** — the chain of processes that determined the total duration. `Total` counts the work on this path, without the time a parent only waited for its children. Speeding up anything outside the path does not make the run faster.
+- **Duration Hotspots** and **Token Hotspots** — the spans that took the longest and used the most tokens.
+- **Error Chains** — appears when spans failed. It follows the failure down to the process marked `[ROOT CAUSE]`.
 
 ---
 
 ## Context Memory Profiler
 
-Analyze context usage for any agent to identify waste and predict exhaustion:
+These two commands look inside a single process and need the daemon. The process must be running or not yet collected.
 
-```bash
-$ rnix ctx-profile <pid>
-Context analysis for PID 5 (code-analyst):
-  Total tokens: 4,567 / budget: 8,192 (56%)
+`rnix ctx-profile` shows what fills the context:
 
-  Breakdown by category:
-    System prompt:  1,245 tokens (27%) ████████░░
-    Skill bodies:     890 tokens (19%) ██████░░░░
-    Dialog history:   980 tokens (21%) ███████░░░
-    Tool results:   1,452 tokens (32%) █████████░
-
-  Activity classification:
-    Active (current step): 2,100 tokens
-    Warm (recent):         1,200 tokens
-    Cold (unreferenced):     800 tokens  ← optimization target
-    Leaked:                  467 tokens  ← unused but not freed
-
-  Growth prediction:
-    Current rate: ~450 tokens/step
-    Estimated exhaustion: step 8 of 10
-    ⚠ Warning: may exceed budget before completion
 ```
+$ rnix ctx-profile 5
+Ctx Profile: PID 5  |  CtxID 2  |  ~4039 tok / 8192 budget
+
+── Classification ─────────────────────────────────────
+Active              1777 tok   44.0%   5 msgs   ← referenced by current reasoning
+Warm                 951 tok   23.5%   6 msgs   ← recently used
+Cold                1311 tok   32.5%   9 msgs   ← not referenced
+Leaked                 0 tok    0.0%   0 msgs   ← stale, not released
+
+── Top Consumers ──────────────────────────────────────
+#1  tool:read             2331 tok   57.7%
+#2  system_prompt         1143 tok   28.3%
+#3  assistant              522 tok   12.9%
+#4  user                    43 tok    1.1%
+
+── Suggestions ────────────────────────────────────────
+• System prompt uses >25% of context; consider trimming
+• Tool results dominate context; consider more concise tool outputs
+```
+
+**Leaked** counts large old tool results that are no longer used but still take up space.
+
+`rnix ctx-growth` shows how the context grew step by step and estimates how many steps are left before it is full:
+
+```
+$ rnix ctx-growth 1
+Context Growth: PID 1  |  4567/8192 tok  |  55.7% used
+...
+```
+
+The alert in its output changes to `WARNING` when less than 20% remains, and to `CRITICAL` below 10%. Both commands accept `--json`.
 
 ---
 
@@ -92,5 +124,5 @@ Context analysis for PID 5 (code-analyst):
 
 - [Debugging](/guide/debugging) — strace and gdb interactive debugging
 - [Time-Travel Debugging](/guide/time-travel) — Record and replay
-- [Visual Dashboard](/guide/dashboard) — Graphical trace timeline
+- [Visual Dashboard](/guide/dashboard) — Browse traces interactively
 - [Token Economy](/guide/token-economy) — Budget management

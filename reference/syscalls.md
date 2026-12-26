@@ -2,21 +2,25 @@
 
 ### 1.1 Overview
 
-The Rnix kernel interface is organized into multiple functional categories, defining a total of 46 syscalls:
+The kernel interface is organized into these categories:
 
-| Category | Syscall Count | Responsibilities |
+| Category | Calls | Responsibilities |
 |---------|-------------|------|
-| Process Management (ProcessManager) | 5 | Process creation, termination, waiting, querying |
-| Context Management (ContextManager) | 5 | Context space allocation, read/write, release, compaction |
-| File System (FileSystem) | 5 | VFS device open, read/write, close, metadata query |
-| Debugging (Debugger) | 1 | Automatic recording and tracing of syscall events |
-| IPC (Send, Recv, Pipe, etc.) | 10 | Inter-process message passing and pipes |
-| Signal & Capability | 10 | Signal handling, capability grant/revoke/check |
-| Supervisor & Init | 10 | Supervisor trees, init bootstrap |
+| Process Management | `Spawn`, `Kill`, `Wait`, `ListProcs`, `GetPID` | Process creation, termination, waiting, querying |
+| Context Management | `CtxAlloc`, `CtxRead`, `CtxWrite`, `CtxFree`, `Compact` | Context space allocation, read/write, release, compaction |
+| File System | `Open`, `Read`, `Write`, `Close`, `Stat` | VFS device open, read/write, close, metadata query |
+| Debugging | `SyscallEvent` recording | Automatic recording and tracing of calls |
+| IPC | `Send`, `Recv`, `Pipe` | Inter-process message passing and pipes |
+| Signals | `Signal`, `SignalTree`, `SigBlock`, `SigUnblock`, `SuspendSubtree`, `ResumeSubtree` | Signal delivery, blocking, pausing process trees |
+| Mounts | `Mount`, `Unmount`, `ListMounts` | MCP server mounts |
+| Concurrency | `SpawnThread`, `JoinThread`, `SpawnCoroutine`, `Yield`, `ResumeCoroutine` | Threads and coroutines inside a process |
+| Supervision | `SpawnSupervisor` | Supervisor trees |
 
-All syscalls return a structured `*SyscallError` on failure (see [6.2 SyscallError](#62-syscallerror)), containing the syscall name, PID, device path, underlying error, and categorized error code.
+These are Go interfaces inside the daemon. `Send`, `Recv`, `Pipe`, `SigBlock`, `SigUnblock`, and the concurrency calls have no tool, command, or IPC method: only Go code inside the kernel can use them. Agents reach the others through tools; CLI commands and external programs reach them through [IPC](/reference/ipc).
 
-All syscall entries and exits are automatically recorded as `SyscallEvent` to the process's `DebugChan` (see [1.5 Debugging](#15-debugging-debugger)).
+Kernel calls return a structured `*SyscallError` on failure, containing the syscall name, PID, device path, underlying error, and an error code. Context and file system calls return `ContextError` and `VFSError` with the same error codes. See [Error Handling](/reference/errors).
+
+Calls are recorded as `SyscallEvent` (see [1.5 Debugging](#_1-5-debugging-debugger)).
 
 ### 1.2 Process Management (ProcessManager)
 
@@ -43,17 +47,22 @@ This is not an exhaustive list; for the full definition see `kernel/kernel.go` (
 | Field | Type | Default | Description |
 |------|------|--------|------|
 | `Model` | `string` | `""` | LLM model name (priority: CLI > Agent manifest > driver default) |
-| `Provider` | `string` | `""` | LLM provider override (CLI `--provider`); `""` = Agent manifest or default `claude` |
-| `ReasoningEffort` | `string` | `""` | Per-spawn reasoning effort override; passed through verbatim; `""` = driver snapshot |
+| `Provider` | `string` | `""` | LLM provider override (CLI `--provider`); `""` = Agent manifest > project `default_provider` > global `default_provider` > `claude` |
+| `ReasoningEffort` | `string` | `""` | Per-spawn reasoning effort override; passed through verbatim; `""` = Agent manifest, then the provider's `reasoning_effort` |
 | `FallbackModel` | `string` | `""` | CLI `--fallback-model` override; `""` = Agent manifest fallback |
 | `FallbackProvider` | `string` | `""` | CLI `--fallback-provider` override; `""` = same-provider fallback |
-| `SystemPrompt` | `string` | `""` | System prompt (when non-empty, appended after Agent instructions) |
-| `MaxTurns` | `int` | `0` | Maximum reasoning steps (`0` = use default `DefaultMaxSteps=10`) |
+| `SystemPrompt` | `string` | `""` | System prompt (when non-empty, placed before the Agent instructions) |
+| `MaxTurns` | `int` | `0` | Maximum reasoning steps (`0` = Agent manifest `max_steps`, otherwise unlimited) |
 | `MaxTokens` | `int64` | `0` | Per-process token budget (`0` = unlimited; `>0` = **suspend** when exhausted) |
-| `ContextBudget` | `int` | `0` | Context-window guard (`0` = no limit; `>0` = terminate when `TokensUsed >= ContextBudget`) |
-| `CtxSize` | `int` | `0` | Optional cap on context message count (`0` = no cap, the default) |
-| `Depth` | `int` | `0` | Process-tree depth for the spawn-recursion guard (`0` = top-level) |
-| `AllowedTools` | `[]string` | `nil` | Authoritative tool-name whitelist; `nil` = derive from `AllowedDevices` / no constraint |
+| `MaxCost` | `float64` | `0` | Per-process cost budget in USD (`0` = unlimited; `>0` = **suspend** when exhausted) |
+| `ContextBudget` | `int` | `0` | Limit on the prompt tokens of a single step (`0` = Agent manifest, otherwise derived from the model's `context_window`). When exceeded, the context is compacted once; if it still does not fit, the process is suspended with `context_full`. Not checked for CLI providers |
+| `CtxSize` | `int` | `0` | Optional cap on context message count (`0` = Agent manifest `ctx_size`, otherwise no cap) |
+| `Depth` | `int` | `0` | Process-tree depth for the spawn-recursion guard (`0` = top-level; more than 4 is rejected) |
+| `AllowedTools` | `[]string` | `nil` | Tool-name whitelist; `nil` = no constraint |
+| `Tools` | `[]string` | `nil` | CLI `--tools`: narrows the tools the agent may use; an unknown tool name makes the spawn fail |
+| `StepTimeout` | `time.Duration` | `0` | Time limit of one reasoning step (`0` = Agent manifest `step_timeout`, otherwise 5 minutes) |
+| `CompactThreshold` | `float64` | `0` | Token usage % that triggers compaction (`0` = 80) |
+| `GracePeriod` | `time.Duration` | `0` | Time a process gets to finish after `SIGTERM` (`0` = 10 seconds) |
 | `StartStep` | `int` | `0` | Resume: start the reasoning loop from this step (`0` = normal start from 1) |
 | `TimeoutMs` | `int64` | `0` | Timeout in milliseconds |
 | `ParentPID` | `PID` | `0` | Parent process PID (`0` = top-level CLI spawn) |
@@ -65,19 +74,20 @@ This is not an exhaustive list; for the full definition see `kernel/kernel.go` (
 | Error Code | Trigger Condition |
 |--------|---------|
 | `NOT_FOUND` | Parent process does not exist (`ParentPID > 0` but lookup failed) |
+| `INVALID` | Parent process has already ended |
 | `INTERNAL` | Context allocation failed or system prompt setup failed |
-| `DRIVER` | LLM device `/dev/llm/claude` open failed |
+| `DRIVER` | The provider cannot be resolved, or its LLM device cannot be opened |
 
 **Behavior:**
 
-1. Creates a `Process` (allocates PID, records Skills, AllowedDevices)
-2. Maintains parent-child relationship (registers to parent's Children list when `ParentPID > 0`)
-3. Aggregates the Agent's `SystemPrompt()` and `AllowedTools()`
-4. `CtxAlloc(64)` — allocates context space
-5. `SetSystemPrompt` + `AppendMessage(user, intent)` — initializes context
-6. `Open("/dev/llm/claude", O_RDWR)` — obtains LLM device FD
-7. Starts goroutine — `Created -> Running` — enters `reasonStep` loop
-8. Triggers `OnSpawn` callback notification (with resolved provider and model)
+1. Checks the depth limit and the tool restrictions
+2. Creates a `Process` with a new PID and a UUID, and registers it with its parent
+3. Computes the device and tool limits: the Agent's own limits intersected with the parent's
+4. Builds the system prompt from the Agent instructions, Skills, project `AGENTS.md` and memory
+5. `CtxAlloc` — allocates the context (no message cap by default) and appends the intent as the first user message
+6. Opens `/dev/llm/<provider>` and keeps the FD for the LLM calls
+7. Starts a goroutine: `Created -> Running`, which runs the `reasonStep` loop
+8. Triggers the `OnSpawn` callback with the resolved provider and model
 
 **Example:**
 
@@ -92,7 +102,7 @@ pid, err := kern.Spawn("Analyze code", agentInfo, kernel.SpawnOpts{
 
 #### Kill
 
-Sends a termination signal to the target process.
+Sends a signal to the target process.
 
 ```
 Signature: Kill(pid PID, signal Signal) error
@@ -113,10 +123,16 @@ Signature: Kill(pid PID, signal Signal) error
 |--------|---------|
 | `NOT_FOUND` | Process does not exist |
 | `INVALID` | Signal value outside the valid range `SIGTERM(1)`..`SIGRESUME(5)` |
+| `INTERNAL` | The signal could not be delivered |
 
 **Idempotency:** Killing a process already in Zombie or Dead state is a no-op and does not return an error.
 
-**Behavior:** Calls the process's `Cancel()` to cancel the context, causing LLM calls in the reasoning goroutine to be interrupted. For `SIGPAUSE`, pauses the reasoning loop; for `SIGRESUME`, resumes a paused loop.
+**Behavior:**
+
+- `SIGTERM` — cancels the current LLM call and gives the process a grace period (10 seconds by default) to finish.
+- `SIGKILL` / `SIGINT` — cancel the process immediately.
+- `SIGPAUSE` / `SIGRESUME` — suspend or resume the process together with its descendants.
+- A termination signal to a **Suspended** process ends it directly. `SIGPAUSE` and `SIGRESUME` sent with `Kill` to a suspended process have no effect; resume it with `Signal` or `rnix resume`.
 
 **Example:**
 
@@ -128,7 +144,7 @@ err := kern.Kill(1, types.SIGTERM)
 
 #### Wait
 
-Blocks until the target process enters Zombie state, then performs the full resource release sequence.
+Blocks until the target process ends, then performs the full resource release sequence.
 
 ```
 Signature: Wait(pid PID) (ExitStatus, error)
@@ -148,6 +164,7 @@ Signature: Wait(pid PID) (ExitStatus, error)
 |------|------|------|
 | `Code` | `int` | Exit code (`0` = normal, non-zero = abnormal) |
 | `Reason` | `string` | Human-readable exit reason |
+| `Result` | `string` | Final output of the process |
 | `Err` | `error` | Underlying error (`nil` on normal exit) |
 
 **Error Codes:**
@@ -156,7 +173,7 @@ Signature: Wait(pid PID) (ExitStatus, error)
 |--------|---------|
 | `NOT_FOUND` | Process does not exist |
 
-**Behavior:** Blocks reading from the `proc.Done` channel. After receiving the exit status, triggers `reapProcess` (resource release sequence, see [7.4 Resource Release Order](#74-resource-release-order)). `reapProcess` guarantees idempotency via `sync.Once` — even if Wait and the background reaper are called concurrently, it executes only once.
+**Behavior:** Blocks until the process ends, then triggers `reapProcess` (see [Resource Release Order](/reference/process-model)). If the process is suspended and later resumed, `Wait` keeps waiting for the resumed one. `reapProcess` runs only once, even if `Wait` and the background reaper are called concurrently.
 
 **Example:**
 
@@ -179,11 +196,12 @@ Signature: ListProcs() []ProcInfo
 
 **Return Value:** `[]ProcInfo`
 
-**ProcInfo Structure:**
+**ProcInfo Structure (main fields):**
 
 | Field | Type | Description |
 |------|------|------|
 | `PID` | `PID` | Process ID |
+| `UUID` | `string` | Stable process identifier; kept across resume and daemon restarts |
 | `PPID` | `PID` | Parent process ID |
 | `State` | `ProcessState` | Process state |
 | `Intent` | `string` | User intent |
@@ -195,6 +213,8 @@ Signature: ListProcs() []ProcInfo
 | `AllowedDevices` | `[]string` | Device permission whitelist |
 | `Provider` | `string` | Resolved LLM provider name |
 | `Model` | `string` | Resolved model name |
+| `SuspendReason` | `string` | Why the process is suspended |
+| `ExitCode` / `ExitReason` | `int` / `string` | Exit status of an ended process |
 
 **Behavior:** Iterates the process table, acquires a lock on each process to read a snapshot. The return value is a value copy with no references to the process objects.
 
@@ -241,14 +261,14 @@ Signature: CtxAlloc(size int) (CtxID, error)
 
 **Return Value:** `(CtxID, error)`
 
-**Default Value:** `0` (no cap). Since 0.13 every production path allocates an uncapped context; context pressure is measured in tokens, not message count. A positive `size` (from `ctx_size`) is an operational escape hatch.
+**Default Value:** `0` (no cap). Context pressure is measured in tokens, not message count; set a positive `size` (from `ctx_size`) only if you need a hard limit on messages.
 
 **Behavior:** Allocates a globally incrementing `CtxID`, creates an empty `Context` object (`Messages` is an empty slice, `MaxSize` is the specified value).
 
 **Example:**
 
 ```go
-cid, err := ctxMgr.CtxAlloc(64)
+cid, err := ctxMgr.CtxAlloc(0)
 ```
 
 ---
@@ -331,7 +351,7 @@ Signature: CtxWrite(cid CtxID, offset int, data []byte) error
 | Error Code | Trigger Condition |
 |--------|---------|
 | `NOT_FOUND` | Context does not exist |
-| `INTERNAL` | JSON parsing failed, capacity full (when `offset=0`), offset out of bounds (`offset < 1` or `offset > len(Messages)`) |
+| `INTERNAL` | JSON parsing failed, message cap reached (when `offset=0` and a cap is set), offset out of bounds (`offset < 0` or `offset > len(Messages)`) |
 
 **Example:**
 
@@ -377,68 +397,76 @@ err := ctxMgr.CtxFree(cid)
 Compacts the context by summarizing historical messages, freeing token capacity.
 
 ```
-Signature: Compact(pid PID, instructions string) (CompactResponse, error)
+Signature: Compact(cid CtxID, opts CompactOpts) (*CompactResult, error)
 ```
 
-**Parameters:**
+To compact a running process from outside, use the IPC `compact` method:
 
-| Parameter | Type | Description |
-|------|------|------|
-| `pid` | `PID` | Target process ID |
-| `instructions` | `string` | Optional custom instructions for the summarization LLM (empty = use default prompt) |
+```json
+{"method": "compact", "payload": {"pid": 7, "custom_instructions": "Keep all file paths"}}
+```
 
-**Return Value:** `(CompactResponse, error)`
-
-**CompactResponse Structure:**
+**Request:**
 
 | Field | Type | Description |
 |------|------|------|
-| `PreTokens` | `int` | Token count before compaction |
-| `PostTokens` | `int` | Token count after compaction |
-| `Restored` | `[]string` | List of restored context items (files, skills, plan) |
+| `pid` | `PID` | Target process ID; the process must be running |
+| `custom_instructions` | `string` | Optional extra instructions for the summarization LLM |
+
+**Response:**
+
+| Field | Type | Description |
+|------|------|------|
+| `pre_tokens` | `int` | Token count before compaction |
+| `post_tokens` | `int` | Token count after compaction |
+| `restored` | `[]string` | Kinds of restored items: `file`, `skill`, `plan` |
 
 **Error Codes:**
 
 | Error Code | Trigger Condition |
 |--------|---------|
 | `NOT_FOUND` | Process does not exist |
-| `INTERNAL` | Compaction already in progress (concurrent lock), LLM summarization failed, or fewer than 2 messages in context |
+| `INTERNAL` | Process is not running, a compaction is already in progress, the LLM summarization failed, or the context has fewer than 2 messages |
 
 **Triggers:**
 
-Automatic compaction is driven only by token usage (the message-slot trigger was removed in 0.13):
+Automatic compaction is driven by token usage. It does not run for CLI providers, which manage their own context:
 
 | Trigger | Condition | Config Field |
 |---------|-----------|-------------|
 | `token_threshold` | Token usage exceeds threshold (scale = model `context_window` × 0.9, or 200k when unset) | `CompactThreshold` (default: `80.0`%) |
 | `precompact` | Not enough room for the upcoming tool results; only reachable when an explicit `ctx_size` cap is set | Automatic |
+| `context_full` | A step's input exceeds `context_budget` | `ContextBudget` |
+| `context_length` | The provider rejects a request as too long | Automatic |
+| `context_full_resume` | A process suspended with `context_full` is resumed | Automatic |
 | `manual` | Via IPC `compact` method | — |
 
 **Landing point and gates (automatic compaction):**
 
-- **Landing below the threshold** — compaction aims for `threshold / 1.5` (53.3% at the default 80%) and must free at least `used − target` tokens; if it cannot, it changes nothing. This keeps it from re-triggering on the next step.
-- **Pre-check** — before calling the LLM, compaction is skipped when the reclaimable history (minus what will be restored) is under 5% of the history. Manual and resume compactions are not gated.
+- **Landing below the threshold** — when old tool outputs are cleared without calling the LLM (early reclaim, or the fallback after a failed compaction), the target is `threshold / 1.5` (53.3% at the default 80%). If that much cannot be freed, nothing is changed, so the prompt cache is not invalidated for little gain.
+- **Pre-check** (`token_threshold` only) — before calling the LLM, compaction is skipped when the reclaimable history (minus what will be restored) is under 5% of the history.
 - **Smaller requests** — tool outputs in the summarization request are truncated to 600 tokens each; the real context is not modified.
-- **Failure latch** — after one automatic compaction failure, automatic compaction pauses for that process (`compact_latched` in `rnix ps` / IPC, plus a `CompactLatch` event). A successful manual compaction re-enables it; resume clears it. Failure events carry `failure_kind`: `timeout`, `cancelled` or `other`.
+- **Failure latch** — after one automatic compaction failure, automatic compaction pauses for that process (`compact_latched` in the IPC process info, plus a `CompactLatch` event). A successful manual compaction re-enables it; resume clears it. Failure events carry `failure_kind`: `timeout`, `cancelled` or `other`. A cancelled compaction (the process was paused or stopped) does not pause automatic compaction.
 
 **Behavior:**
 
-1. Acquires exclusive compact lock (`TryLockCompact`) — only one compaction per process at a time
-2. Collects all messages under read lock
+1. Acquires the compact lock — only one compaction per process at a time
+2. Takes a snapshot of all messages
 3. Calls LLM with a structured 9-section summarization prompt
-4. Inserts `[compact_boundary]` marker message with pre-token count and trigger type
-5. Stores LLM-generated summary as the new conversation base
-6. Restores post-compact context: recently-read files (up to 5, 50K tokens total), active skills (up to 25K tokens), and current plan
+4. Checks the summary; a truncated, refused or empty summary counts as a failure and the history stays unchanged
+5. Replaces the history with a `[compact_boundary]` marker message and the summary
+6. Restores post-compact context: recently-read files (up to 5; 5K tokens each, 50K in total), active skills (5K each, 25K in total), and the current plan
 
 **Configuration:**
 
 | Field | Type | Default | Description |
 |------|------|--------|------|
 | `CompactThreshold` | `float64` | `80.0` | Token usage % to trigger automatic compaction |
-| `CompactTimeout` | `duration` | derived | Timeout for the compact LLM call. Priority: spawn option > `agent.yaml` `compact_timeout` > provider `timeout_sec` × 4 (driver default 5 min → 20 min, capped at 20 min on overflow) > `30s` floor |
-| `BackpressureThreshold` | `float64` | `70.0` | Token usage % (based on the provider-reported prompt tokens) above which a backpressure hint is added to the system prompt |
+| `CompactTimeout` | `duration` | derived | Timeout for the compact LLM call. Priority: spawn option > `agent.yaml` `compact_timeout` > provider `timeout_sec` × 4 (driver default 5 min → 20 min) > `30s` floor |
 
-**Feature Flag:** `compaction: true` in the feature profile enables automatic compaction.
+Above 70% usage (based on the provider-reported prompt tokens), a hint to save context is added to the system prompt. This value is fixed.
+
+**Feature Flag:** automatic compaction can be turned off with the `compaction` flag of the [feature profile](/guide/configuration#feature-profiles). It is on in every profile except `baseline`.
 
 ---
 
@@ -473,7 +501,7 @@ Signature: Open(pid PID, path string, flags OpenFlag) (FD, error)
 | Error Code | Trigger Condition |
 |--------|---------|
 | `NOT_FOUND` | Device does not exist |
-| `DRIVER` | Device factory failed to create file |
+| `DRIVER` | The driver failed to open the path. A driver may return a more specific code, such as `PERMISSION` or `NOT_FOUND` |
 
 **Example:**
 
@@ -506,7 +534,7 @@ Signature: Read(pid PID, fd FD, length int) ([]byte, error)
 | Error Code | Trigger Condition |
 |--------|---------|
 | `NOT_FOUND` | FD is invalid (process has no FDTable or FD does not exist) |
-| `DRIVER` | Driver read failed |
+| `DRIVER` | Driver read failed; a driver may return a more specific code |
 
 **Example:**
 
@@ -540,7 +568,7 @@ Signature: Write(ctx context.Context, pid PID, fd FD, data []byte) error
 | Error Code | Trigger Condition |
 |--------|---------|
 | `NOT_FOUND` | FD is invalid |
-| `DRIVER` | Driver write failed |
+| `DRIVER` | Driver write failed; a driver may return a more specific code, such as `TIMEOUT` or `RATE_LIMIT` |
 
 > `Write` accepts a `context.Context` parameter to support interrupting in-progress LLM calls during Kill. This is the only VFS operation that requires a `ctx` parameter.
 
@@ -630,7 +658,7 @@ stat, err := v.Stat("/dev/llm/claude")
 
 #### SyscallEvent Automatic Recording
 
-All syscall entries and exits are automatically recorded as `SyscallEvent`, delivered through the process's `DebugChan` (buffer size 256).
+Calls made by a process are recorded as `SyscallEvent`. They are written to `events.jsonl` in the process's data directory and delivered through the process's `DebugChan` (buffer size 256) for live tracing.
 
 **Event Creation:**
 
@@ -655,20 +683,20 @@ debug.CompleteEvent(&event, result, err, duration)
 | `Result` | `any` | Return value |
 | `Err` | `error` | Error information |
 | `Duration` | `time.Duration` | Execution duration |
+| `TraceID` / `SpanID` | `string` | Distributed tracing identifiers |
 
 **Delivery Mechanism:**
 
 - Written non-blockingly to `DebugChan` via `debug.EmitEvent(ch, event)`
-- Silently dropped when the buffer is full (does not block syscall execution)
+- When the buffer is full, the oldest event is dropped; the call itself never blocks
 - Skipped when `DebugChan` is `nil` (zero overhead)
 - Before closing, `proc.DebugChan` is set to `nil` first (under lock) to prevent concurrent writes
 
-**Consumption:** Retrieved via streaming through the IPC `attach_debug` method (see [5.8 AttachDebug Streaming Protocol Example](#58-attachdebug-streaming-protocol-example)).
+**Consumption:** Streamed through the IPC `attach_debug` method (see [IPC Architecture](/reference/ipc)); this is what `rnix strace` uses.
 
 ---
 
-
-### 8.1 IPC Management (IPCManager)
+### 1.6 IPC Management (IPCManager)
 
 #### Send
 
@@ -684,7 +712,7 @@ Signature: Send(senderPID PID, targetPID PID, data []byte) error
 | `targetPID` | `PID` | Target process ID |
 | `data` | `[]byte` | Message data |
 
-**Error Codes:** `NOT_FOUND` (target process does not exist)
+**Error Codes:** `NOT_FOUND` (the sender or target does not exist, or the target has ended)
 
 #### Recv
 
@@ -694,7 +722,7 @@ Block to receive a message.
 Signature: Recv(pid PID) (*Message, error)
 ```
 
-Blocks until a message arrives or the queue is closed (when the process exits).
+Blocks until a message arrives. If the queue is closed or the process is cancelled while waiting, it returns `TIMEOUT`.
 
 #### Pipe
 
@@ -704,9 +732,9 @@ Create an inter-process pipe.
 Signature: Pipe(writerPID PID, readerPID PID) (writeFD FD, readFD FD, error)
 ```
 
-Returns two file descriptors: writer end and reader end. The AgentShell `|` syntax calls this syscall under the hood.
+Returns two file descriptors: the writer end and the reader end. The pipe buffers up to 64 KiB. After the writer closes, the reader gets the remaining data and then end-of-file; writing after the reader closes returns `BROKEN_PIPE`.
 
-### 8.2 Signal Management (SignalManager)
+### 1.7 Signal Management (SignalManager)
 
 #### Signal
 
@@ -720,11 +748,21 @@ Signature: Signal(pid PID, sig Signal) error
 
 | Signal | Value | Blockable | Custom Handler | Default Behavior |
 |--------|-------|-----------|----------------|------------------|
-| `SIGTERM` | `1` | Yes | Yes | Cancel context |
-| `SIGKILL` | `2` | No | No | Force Cancel |
-| `SIGINT` | `3` | Yes | Yes | Cancel context |
-| `SIGPAUSE` | `4` | Yes | Yes | Pause reasoning loop |
-| `SIGRESUME` | `5` | Yes | Yes | Resume reasoning loop |
+| `SIGTERM` | `1` | Yes | Yes | End the process, with a grace period |
+| `SIGKILL` | `2` | No | No | End the process immediately |
+| `SIGINT` | `3` | Yes | Yes | End the process immediately |
+| `SIGPAUSE` | `4` | Yes | Yes | Suspend the process and its descendants |
+| `SIGRESUME` | `5` | Yes | Yes | Resume the process and its suspended descendants |
+
+Unlike `Kill`, `Signal` returns `NOT_FOUND` for a process that has already ended.
+
+#### SignalTree
+
+```
+Signature: SignalTree(pid PID, sig Signal) (int, error)
+```
+
+Delivers a signal to a process and all its descendants, and returns the number of processes reached.
 
 #### SigBlock / SigUnblock
 
@@ -733,56 +771,56 @@ Signature: SigBlock(pid PID, sig Signal) error
 Signature: SigUnblock(pid PID, sig Signal) error
 ```
 
-When a signal is blocked, it enters the pending set. When unblocked, pending signals are delivered immediately.
+A blocked signal is kept as pending and delivered when it is unblocked. Blocking `SIGKILL` returns `INVALID`.
 
-Signal delivery uses `resolveSignalDisposition` to atomically determine the dispatch path within a single lock hold, avoiding TOCTOU races.
-
-### 8.3 Process Group Management (ProcGroupManager)
+#### SuspendSubtree / ResumeSubtree
 
 ```
-Signature: JoinGroup(pid PID, groupID PGID) error
-Signature: LeaveGroup(pid PID, groupID PGID) error
-Signature: GetProcGroup(groupID PGID) ([]PID, error)
-Signature: SignalGroup(groupID PGID, signal Signal) error
+Signature: SuspendSubtree(root PID) (int, error)
+Signature: ResumeSubtree(root PID) (affected int, skipped int, err error)
 ```
 
-`SignalGroup` broadcasts a signal to all members of the group, used for batch control in Compose orchestration.
+Suspend or resume a process and its descendants. Neither affects the parent of `root`. See [Process Resume](/guide/process-resume).
 
-### 8.4 Mount Management (MountManager)
+### 1.8 Mount Management (MountManager)
 
 ```
 Signature: Mount(path string, config MCPConfig) error
 Signature: Unmount(path string) error
-Signature: UnmountAll() error
+Signature: ListMounts() []MCPMount
 ```
 
-MCP servers are mounted to `/mnt/mcp/{pid}-{serverName}` paths. `UnmountAll` is called during Shutdown.
+MCP servers are mounted to `/mnt/mcp/{pid}-{serverName}` paths; any other path returns `INVALID`, and a server that cannot be started returns `DRIVER`. A process's mounts are released when it ends, and all remaining mounts when the daemon stops.
 
-### 8.5 Three-Level Concurrency Model
+### 1.9 Three-Level Concurrency Model
+
+A process can run threads and coroutines. The parent process must be running, otherwise these calls return `INVALID`.
 
 #### SpawnThread
 
 ```
-Signature: proc.SpawnThread(intent string, fn func(*Thread)) (TID, error)
+Signature: SpawnThread(parentPID PID, intent string) (TID, error)
+Signature: JoinThread(parentPID PID, tid TID) error
 ```
 
-Shares parent process context with an independent goroutine. When the parent process is killed, child Thread contexts are also cancelled.
+A thread shares the parent process's context and runs in its own goroutine. It is cancelled when the parent process is cancelled.
 
 #### SpawnCoroutine
 
 ```
-Signature: proc.SpawnCoroutine(intent string, fn func(*Coroutine)) (CoID, error)
-Signature: proc.ResumeCoroutine(coid CoID) (any, error)
+Signature: SpawnCoroutine(parentPID PID, fn CoroutineFunc) (CoID, error)
+Signature: Yield(parentPID PID, coID CoID, value any) error
+Signature: ResumeCoroutine(parentPID PID, coID CoID) (any, error)
 ```
 
-Cooperative scheduling via `yieldCh`/`resumeCh` channel pairs for value passing.
+`CoroutineFunc` is `func(yield func(any)) any`. Coroutines are scheduled cooperatively: each `ResumeCoroutine` runs the function to its next `yield` and returns the yielded value.
 
-### 8.6 Supervisor Management
+### 1.10 Supervisor Management
 
 ```
 Signature: SpawnSupervisor(spec SupervisorSpec) (PID, error)
 ```
 
-Creates a Supervisor tree node, supporting `one_for_one`, `one_for_all`, and `rest_for_one` restart strategies.
+Creates a supervisor and starts its children. Strategies: `one_for_one` (default), `one_for_all`, `rest_for_one`. By default a supervisor allows 3 restarts within 60 seconds. A spec without children or with an unknown strategy returns `INVALID`. See [Monitoring & Supervisor](/guide/monitoring).
 
 ---

@@ -1,45 +1,51 @@
 # Visual Debugging Dashboard
 
-The `rnix dashboard` command launches a multi-pane TUI for visual debugging, combining agent tree view, tracing timeline, context heatmap, process details, intent visualization, and more in a single interface.
+The `rnix dashboard` command opens a full-screen terminal interface for watching and debugging processes. The process tree is on the left. The right side shows one pane at a time: timeline, context heatmap, details, intents, security, traces, or evaluation.
 
 ---
 
 ## Overview
 
 ```bash
-$ rnix dashboard
+rnix dashboard                     # all processes
+rnix dashboard --pid 12            # start with PID 12 selected
+rnix dashboard --follow            # follow the most active process
+rnix dashboard --load <record-id>  # replay a recording, no daemon needed
+rnix -i "Analyze the project" --dashboard
 ```
 
 ```
-┌─ Agent Tree ──────────┬─ Tracing Timeline ─────────────────────┐
-│                        │                                        │
-│ ● PID 1 (running)      │ [0.0s]─────[3.8s]─────[8.0s]──[10.5s]│
-│   ├─ ● PID 5 analyst   │  ██████    Open Read Write Close      │
-│   ├─ ⏸ PID 6 doc-gen   │       ████████ LLM call (5.2s)        │
-│   └─ ○ PID 7 checker   │                    ██ tool call        │
-│                        │                                        │
-├────────────────────────┼────────────────────────────────────────┤
-│ Context Heatmap        │ Details                                │
-│ ████ System prompt 27% │ PID 5: code-analyst                   │
-│ ███  Skill bodies  19% │ State: running, Step: 4/10            │
-│ ████ Dialog        21% │ Tokens: 2,340 / 8,192                 │
-│ █████ Tool results 32% │ Skills: code-analysis, security-scan  │
-└────────────────────────┴────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│ Title bar                                            │
+├───────────────────┬──────────────────────────────────┤
+│ 1 Agent Tree      │ Right pane, one of:              │
+│                   │ 2 Timeline (default)  3 Heatmap  │
+│                   │ 4 Detail    5 Intent  6 Security │
+│                   │ 7 Trace     8 Eval               │
+├───────────────────┴──────────────────────────────────┤
+│ Detail card for the selected process                 │
+├──────────────────────────────────────────────────────┤
+│ Status bar                                           │
+└──────────────────────────────────────────────────────┘
 ```
+
+The process selected in the tree decides what the other panes show. Press `?` at any time for the list of keys.
+
+Set `RNIX_ASCII=1` if your terminal cannot display the Unicode symbols.
 
 ---
 
-## View Modes
+## Views
 
-The dashboard supports three view modes for flexible layout control:
+The status bar shows the current view:
 
-| Mode | Description | Key |
+| View | Description | Key |
 |------|-------------|-----|
-| **Default** | Standard multi-pane layout (tree + timeline + heatmap) | `d` |
-| **Expanded** | Enlarges the focused pane, shrinks others | `e` |
-| **Fullscreen** | Shows only the focused pane, fills entire screen | `f` |
-
-Cycle through modes with `v`. The current mode indicator appears in the status bar.
+| `[MONITOR]` | Tree on the left, one pane on the right (default) | — |
+| `[EXPANDED]` | The focused pane fills the screen | `z`, then `z` or `Esc` to go back |
+| `[INSPECTOR]` | Step Inspector: one reasoning step in full | `L` |
+| `[DEBUG]` | Tree plus a combined stream of steps and syscalls | `d` |
+| `[REPLAY]` | Playback of a recording | `--load` |
 
 ---
 
@@ -47,255 +53,202 @@ Cycle through modes with `v`. The current mode indicator appears in the status b
 
 ### Agent Tree Pane
 
-Real-time display of all processes with parent-child relationships:
+Shows all processes with their parent-child relationships. Processes that have finished stay in the same tree as the running ones.
 
-- Process state indicators: `●` running, `⏸` paused, `◐` zombie, `✕` failed, `○` dead
-- Token consumption per process
-- Current execution stage (step N/M)
-- Expand/collapse subtrees with arrow keys
-- Shows process UUID alongside PID for unique identification
-- **Subtree pause/resume**: select a parent process and toggle pause to affect the entire subtree
+- Each row shows the intent, the PID, the state, the start time, tokens, and the elapsed time. Live processes also show how full the context is, as `ctx:N%`. Finished ones show `✓` or `✗`.
+- Processes loaded from disk have no PID any more and are listed by the last 6 characters of their UUID.
+- State marks: `🟢` running, `🟡` suspended, followed by a short reason, `⏸` paused. Failed processes are shown in red.
+- `●` at the end of a row means that the process is being recorded.
+- Finished subtrees can be folded with `Enter`; a folded one is marked with `▶`.
+- The elapsed time does not include time spent paused.
+- When the pane is expanded with `z`, a summary line counts running, done, failed, and interrupted processes, and `/` searches the tree.
 
-### Tracing Timeline Pane
+Long histories are loaded page by page, newest first. Scroll to the bottom of the tree to load older processes.
 
-Horizontal timeline showing syscall events for the selected agent (or entire Compose workflow):
+### Timeline Pane {#tracing-timeline-pane}
 
-- **Default sort: ascending** — steps are displayed oldest-first, matching debug reading order. Press `o` to toggle between ascending and descending.
-- **Three-level detail**: press `Enter` on an event to drill down:
-  - Level 1: Event category (LLM / Tool / IPC / VFS)
-  - Level 2: Event parameters and timing
-  - Level 3: Full request/response payload
-- **Tool call aggregation (toolAggGroup)**: 3+ consecutive steps with the same tool are folded into a group (`▶`). Press `Enter` on the group header to expand; press again to collapse. `[`/`]` jump between groups.
-- **Cache hit rate column**: each LLM step shows a cache hit % computed with driver-aware semantics (see [LLM Providers](/guide/llm-providers#prompt-caching)).
-- **Per-step LLM details**: the step inspector also shows cache-write tokens, the provider's stop reason (truncation such as `max_tokens` is highlighted), and reasoning tokens when the provider reports them (`Reasoning:` line, observation only).
-- **Dynamic context window**: the timeline header shows the context window size for the current model.
-- **Stall intensity rendering**: stalled steps show visual intensity indicators — color-coded by duration and severity
-- **EXIT severity**: uses authoritative `ExitCode` from the process for exit event coloring
-- Zoom in/out with `+`/`-`
-- Scroll with left/right arrows
-- Filter by category: `f` → LLM / Tool / IPC / VFS
-- LLM calls highlighted with duration annotation
+Lists the reasoning steps of the selected process together with system events such as compaction, stalls, and exits.
+
+- **Order**: oldest first. Press `o` to reverse it.
+- **Three levels of detail**: the one-line summary, the expanded step (`Enter` or `v`), and the debug detail with the messages sent to the LLM (`V`).
+- **Folding**: three or more consecutive steps with the same tool are folded into one group (`▶`). `Enter` on the group header opens or closes it, `[` and `]` jump between groups.
+- **Header**: number of steps, sort direction, total tokens, and, on wide screens, how often each action occurred and the number of errors.
+- **Filter**: press `f` to hide or show types of steps and events. See [Filter Mode](#filter-mode).
+
+Script runs also show their statements here. See [Script-Runner Observability](/guide/debugging#script-runner-observability).
 
 ### Context Heatmap Pane
 
-Visualizes the selected agent's context composition:
+Shows what fills the context of the selected process:
 
-- Color-coded by source: system prompt / skill instructions / tool results / dialog history
-- Area proportional to token count
-- Color intensity indicates activity level (active / warm / cold)
+- One segment each for the system prompt, skills, tool results, user messages, assistant messages, and leaked results (large old tool results that are still in the context)
+- Every segment is listed with its tokens, its share, and its activity: active, warm, cold, or leaked
+- `Enter` shows or hides the details of the selected segment
 
-### Process Detail Panel
+[`rnix ctx-profile`](/guide/distributed-tracing#context-memory-profiler) gives a similar analysis on the command line.
 
-Press `Enter` on a process in the tree to open the detail panel:
+### Detail Pane
 
-- Full process metadata (PID, UUID, PPID, state, provider, model)
-- Skills loaded and allowed devices
-- Token usage and budget; context usage is computed from current occupancy, not cumulative spend
-- Lifetime token spend: input, cache read, cache write and output (persisted across resume)
-- Exit reason / suspend reason, and flags such as paused automatic compaction
-- Current step and execution progress
-- MCP mount information
-- **Heartbeat status**: live, stalled, or paused indicator with stall intensity for degraded processes
-- **Pause duration**: for suspended processes, shows elapsed pause time
+Press `4` for the full details of the selected process:
 
-### Stall Intensity Rendering
+- PID, UUID, state, intent, provider, model, reasoning effort, and running time without pauses
+- Allowed devices, skills, and open file descriptors
+- Context: number of messages, tokens, and share of the context budget in use now
+- Token spend over the whole life of the process: input, cache read, cache write, and output
+- Origin and descendants of forked processes
+- For the Claude CLI: the binary, the permission mode, and the detected capabilities
 
-When a process stalls (stops sending heartbeats but hasn't exceeded timeout), the detail panel renders visual indicators:
+The two-line card below the panes shows a short version of this. For a finished process it shows the exit code, the time range, and, after a failure, the reason.
 
-| Level | Indicator | Meaning |
-|-------|-----------|---------|
-| **Normal** | Green pulse | Heartbeat received within threshold |
-| **Stall Warning** | Yellow pulse | Heartbeat overdue, process may be stuck on a long operation |
-| **Stall Critical** | Red pulse | Heartbeat significantly overdue, may require intervention |
+### Stall Display
 
-Stall detection is passive (warn-only) — the dashboard reports status but does not automatically intervene.
+When a running process has sent no sign of life for longer than its step timeout, the Detail pane adds a stall section with the stall level, the time since the last heartbeat, and a bar:
 
-### Prompt View
+| Consecutive detections | Color |
+|------------------------|-------|
+| 1–2 | Yellow |
+| 3 | Bold yellow |
+| 4 or more | Red |
 
-Press `P` (Shift+P) on a selected step in the Timeline to inspect the LLM prompt at that point. The Prompt Viewer has three tabs:
+This is a warning only. The dashboard and the daemon never stop a process because of it. See [Heartbeat Monitor](/guide/monitoring#heartbeat-monitor).
 
-- **Messages**: Conversation history with role indicators (system, user, assistant, tool). For CLI driver processes (Claude CLI, Cursor CLI), the initial user intent is automatically seeded as the first message.
-- **System**: Full system prompt content loaded for this process, including agent instructions and skill bodies.
-- **Tools**: Details of the tool invoked at this step — name, description, path/parameters, input JSON, result output, error (if any), and execution duration. This information is sourced from the StepRecord, matching what the Timeline displays.
+### Intent Pane
 
-Navigate between tabs with `←`/`→` or click the tab headers. Step through the timeline with `↑`/`↓` to compare prompts across steps.
+Press `5` for the trees created by [`rnix apply`](/guide/intent-system):
 
-### Intent Tree Panel
+- States: pending, decomposing, await_confirm, executing, completed, failed, interrupted
+- `Enter` on a tree folds it; `Enter` on a node opens the timeline of its process
 
-Press `i` to toggle the Intent Tree visualization:
+### Security Pane
 
-- Shows the decomposition DAG for declarative intents
-- Node states: pending, decomposing, await_confirm, executing, completed, failed
-- Dependency edges between sub-intents
-- Progress indicators per node
+Press `6` for the [immune system](/guide/security): its status, the number of known threats, the current alerts with the deviation from normal behavior, and suspended processes. `Enter` opens the timeline of the process.
 
-### Security Anomaly Panel
+### Trace Pane
 
-Press `s` to toggle the Immune System anomaly panel (when immune system is enabled):
+Press `7` for the list of [traces](/guide/distributed-tracing). `Enter` opens the span tree with duration, tokens, and status. `Enter` on a span jumps to its process, `Esc` goes back.
 
-- Active security alerts with severity levels
-- Behavior baseline deviations
-- Threat signatures matched
-- Suspended process list
+### Evaluation Pane
 
-### Distributed Tracing Panel
+Press `8` for data on how agents work together. It has three views, selected with `!`, `@`, and `#`, or with `h`/`l`:
 
-Press `t` to toggle the distributed tracing panel:
-
-- Span tree visualization for cross-process causal tracing
-- Trace ID and span hierarchy
-- Duration and token usage per span
-- Critical path highlighting
-
-### Multi-Agent Evaluation Panel
-
-Press `m` to toggle the multi-agent evaluation view:
-
-- Agent reputation scores
+- Reputation scores
 - Collaboration topology
-- Skill synergy data
-- SLA compliance metrics
+- Skill synergies
 
 ---
 
-## Unified Process Tree (with History)
+## Step Inspector
 
-The Agent Tree pane shows **all** processes — running, completed, failed, and suspended — in a single unified view. There is no separate history mode; dead processes appear alongside active ones.
+Press `L` to see one reasoning step of the selected process in full, or `P` in the Timeline to open it on the system prompt. It works for running and finished processes. The number keys select what is shown:
 
-- Columns: PID, state indicator (`●` running, `⏸` paused, `✓` done, `✕` failed), agent/model, tokens, elapsed, exit code, reason
-- **Elapsed time freezing**: when a process is paused (SIGPAUSE), its elapsed timer freezes at `PausedAt - CreatedAt` instead of continuing to advance. The timer resumes counting when the process is resumed (SIGRESUME).
-- Summary bar: Running / Done / Failed / Suspended counts, total tokens, average lifetime
-- Sort modes: by time (newest first, active before dead), by PID, or by state
-- Historical processes are loaded from persisted data in `.rnix/data/steps/<uuid>/proc-info.json`
-- Dead subtrees can be collapsed/expanded for cleaner navigation
-- Select any process (alive or dead) to view its full observation data:
-  - **Detail panel** — PID, UUID, provider/model, state, skills, tokens, heartbeat status
-  - **Timeline** — events loaded from `events.jsonl` on disk
-  - **Heatmap** — context snapshot from `ctx-profile.json`
-  - **Steps/LLM** — reasoning steps from `steps.jsonl` + system prompt from `process-meta.json`
+| Key | Content |
+|-----|---------|
+| `1` | **Conversation** — the messages with their roles |
+| `2` | **System** — the system prompt |
+| `3` | **Tool I/O** — input and result of the tools in this step |
+| `4` | **Meta** — tokens, cache hit rate, stop reason, provider, and model |
+| `5` | **Raw JSON** — the stored step record |
+| `6` | **Raw I/O** — the [request and response](/guide/debugging#raw-llm-io) as sent and received |
 
-### Process-List Pagination
+The cache hit rate takes into account that providers count cached tokens differently (see [Prompt Caching](/guide/llm-providers#prompt-caching)). The Meta view also shows reasoning tokens if the provider reports them.
 
-For sessions with large process histories, the Dashboard loads processes **page by page** in most-recent-first order rather than fetching everything at once, so it stays responsive as history grows. Historical processes already loaded are **preserved** as new pages arrive, keeping the process tree intact while you scroll further back.
-
-### Identity & Health Display
-
-- **Real-time health counts** distinguish the **active process set** from historical entries and fold in recently-failed processes, so a fast Running → Dead transition is no longer missed or misreported in the summary bar.
-- **UUID display** identifies each process by its **distinguishing trailing characters** rather than a shared leading prefix (short IDs are the last 6 characters of the UUID).
-- **Timestamps** show **time-only for today's entries** and a date prefix for older ones.
-
-### Resumable Process Listing
-
-Press `R` (Shift+R) to filter the tree to show only resumable processes — Suspended, Zombie, and Dead processes with persisted data on disk. From this view, press `Enter` on a process to resume it.
-
-### LLM Conversation Viewer
-
-Press `L` (Shift+L) on a selected process (running or historical) to enter the full-screen LLM conversation viewer:
-
-- Step-by-step navigation (`h`/`l` or `←`/`→`) through reasoning steps
-- Each step shows the complete LLM request and response
-- Role indicators (system, user, assistant, tool) with token counts
-- For historical (dead) processes, data is loaded from `steps.jsonl` on disk
-- Step list panel shows action type, token count, and duration per step
-- Press `Esc` to return to the previous view
+| Key | Action |
+|-----|--------|
+| `h`/`l` or `←`/`→` | Previous / next step |
+| `H` / `L` | First / last step |
+| `j`/`k`, `PgDn`/`PgUp`, `g`/`G` | Scroll |
+| `/` and `?` | Search forward / backward; `n`/`N` for the next / previous match |
+| `d` | Compare with another step; `dd` picks the step to compare with |
+| `F` | Follow new steps |
+| `y` | Copy |
+| `o` | Open in `$PAGER` |
+| `Esc` | Back |
 
 ---
 
 ## Debug Mode
 
-Press `d` to enter debug mode — a dedicated view combining real-time strace events with context profiling:
-
-- **Strace pane** — live syscall event stream (Open, Read, Write, Close) with timing and device annotations
-- **Context profile pane** — segment-level context heatmap and budget analysis
-- **Device latency stats** — per-device average latency and error counts
-- For historical processes, events are loaded from `events.jsonl` on disk
-
-### Debug Mode Keybindings
+Press `d` with a process selected. The tree stays on the left. The right side shows steps, syscalls, and thinking in one stream. Below it are the shares of the context by role and the average latency and error count per device. For finished processes the data comes from disk.
 
 | Key | Action |
 |-----|--------|
-| `j`/`k` | Navigate events |
-| `s` | Toggle strace stream |
-| `S` (Shift+S) | Toggle step-mode display |
-| `f` | Filter events by category |
-| `v` | Expand event detail |
-| `Tab` | Switch between strace and context panes |
-| `d` or `Esc` | Exit debug mode |
+| `Tab` | Switch between tree and stream |
+| `j`/`k` | Move |
+| `s` | Show / hide syscalls |
+| `v` or `Enter` | Expand the entry |
+| `f` | Filter |
+| `d` or `Esc` | Leave debug mode |
 
 ---
 
 ## Navigation
 
-### V2.1 Key Bindings
-
-The dashboard follows V2.1 navigation conventions:
-
-| Key | Context | Action |
-|-----|---------|--------|
-| `j`/`↓` | Tree, Timeline, History | Move down one visible row (skips collapsed group internals) |
-| `k`/`↑` | Tree, Timeline, History | Move up one visible row |
-| `Enter` | Timeline | **Context-aware**: on group header → toggle fold; on leaf → drill-in (Level 2 expand) |
-| `[` | Timeline | Dual-mode: no search → jump to previous group; search active → previous match |
-| `]` | Timeline | Dual-mode: no search → jump to next group; search active → next match |
-| `e` | Timeline | Expand all steps — **sticky**: new steps auto-expand |
-| `E` (Shift+E) | Timeline | Expand errors-only — sticky mode showing only error steps |
-| `C` | Timeline | Collapse all steps |
-
-### Pane Navigation
+### Panes
 
 | Key | Action |
 |-----|--------|
-| `1`–`8` | Jump directly to pane by number |
-| `Tab` | Cycle focus to next pane |
-| `Shift+Tab` | Cycle focus to previous pane |
-| `z` | Expand focused pane / restore layout |
+| `1` | Focus the tree |
+| `2`–`8` | Show this pane on the right |
+| `Tab` / `Shift+Tab` | Switch focus between the tree and the right pane |
+| `z` | Expand the focused pane / go back |
+| `Esc` | Go back one level |
 
-### Scrolling (Tree, Timeline, History)
-
-| Key | Action |
-|-----|--------|
-| `j`/`↓` | Move down one item |
-| `k`/`↑` | Move up one item |
-| `PgDn` | Page down |
-| `PgUp` | Page up |
-| `g`/`Home` | Jump to top |
-| `G`/`End` | Jump to bottom |
-
-### Timeline-Specific
+### Scrolling (Tree and Timeline)
 
 | Key | Action |
 |-----|--------|
-| `Enter` | Context-aware: fold toggle or drill-in |
-| `v` | Expand step detail (L2) |
-| `V` (Shift+V) | Debug detail (L3) |
-| `e` | Expand all — sticky |
-| `E` (Shift+E) | Expand errors-only — sticky |
+| `j`/`↓`, `k`/`↑` | Down / up one visible row |
+| `PgDn` / `PgUp` | Page down / up |
+| `Ctrl+D` / `Ctrl+U` | Half a page down / up |
+| `g`/`Home`, `G`/`End` | Top / bottom |
+
+### Tree
+
+| Key | Action |
+|-----|--------|
+| `Enter` or `Space` | Select the process, or fold / unfold a finished subtree |
+| `s` | Sort by time, PID, or state |
+| `o` or `S` | Reverse the sort direction |
+| `f` | Fork the selected finished process |
+
+### Timeline
+
+| Key | Action |
+|-----|--------|
+| `Enter` | On a group header: fold / unfold. On a step: expand / collapse |
+| `v` | Expand the step |
+| `V` | Debug detail |
+| `e` | Expand all steps, including new ones |
+| `E` | Expand only steps with errors |
 | `C` | Collapse all |
-| `o` | Toggle sort direction (ascending ↑ default / descending ↓) |
-| `[` | Jump to previous group / search match |
-| `]` | Jump to next group / search match |
-| `n` | Jump to next error |
-| `N` (Shift+N) | Jump to previous error |
-| `P` (Shift+P) | Open prompt viewer for selected step |
-| `f` | Enter filter mode |
+| `o` | Reverse the sort direction |
+| `[` / `]` | Previous / next group; during a search, previous / next match |
+| `/` | Search |
+| `n` / `N` | Next / previous error; during a search, next / previous match |
+| `P` | Open the Step Inspector on the system prompt |
+| `f` | Filter mode |
 
-### Filter Mode (press `f` in Timeline)
+### Filter Mode (press `f` in Timeline) {#filter-mode}
 
-| Key | Action |
-|-----|--------|
-| `T` | Toggle tool_call steps |
-| `P` | Toggle plan steps |
-| `A` | Toggle text steps |
-| `C` | Toggle complete steps |
-| `S` | Toggle spawn steps |
-| `R` | Toggle replan steps |
-| `Z` | Toggle specialize steps |
-| `*` | Enable all |
-| `Esc` | Exit filter mode |
+Each key hides or shows one type. The filter bar shows which types are on.
+
+| Key | Steps | Key | Events |
+|-----|-------|-----|--------|
+| `t` | tool_call | `C` | compaction |
+| `p` | plan | `b` | budget |
+| `a` | text | `x` | spawn |
+| `c` | complete | `X` | exit |
+| `s` | spawn | `T` | stall |
+| `r` | replan | `i` | immune |
+| `z` | specialize | `S` | script |
+
+`*` shows everything again, `f` leaves filter mode.
+
+Use `r`, `z`, and `X` as filter keys only in [debug mode](#debug-mode). Elsewhere they keep their normal meaning: resume, expand, and dismiss alerts.
 
 ### Top to Dashboard Navigation
 
-From `rnix top`, press `d` to switch directly to the dashboard, carrying the current process selection.
+In `rnix top`, press `Enter` to open the dashboard for the selected process.
 
 ---
 
@@ -303,20 +256,20 @@ From `rnix top`, press `d` to switch directly to the dashboard, carrying the cur
 
 | Key | Action |
 |-----|--------|
-| `p` | Pause/resume selected process (toggle SIGPAUSE/SIGRESUME) |
-| `P` (Shift+P) | Pause/resume entire subtree (SignalTree with propagation) |
-| `K` (Shift+K) | Kill selected process |
-| `R` (Shift+R) | Resume suspended process (from persisted state) |
-| `l` | View log for selected process |
-| `r` | Toggle recording for selected process |
-| `a` | Toggle alerts panel |
-| `A` (Shift+A) | Follow the most active process on/off |
-| `L` (Shift+L) | Open LLM conversation viewer |
-| `d` | Enter Debug mode |
-| `?` | Show keyboard shortcut help overlay |
-| `q` | Quit dashboard |
+| `p` | Pause the selected process and its subtree |
+| `r` | Resume: a suspended process with its subtree, a finished one from its saved state |
+| `K` | Kill the selected process (asks first; works in the tree) |
+| `l` | View the log of the selected process (works in the tree) |
+| `R` | Start / stop recording the selected process |
+| `A` | Follow the most active process on/off |
+| `a` | Open / close the alert strip |
+| `X` | Dismiss all alerts |
+| `d` | Debug mode |
+| `L` | Step Inspector |
+| `?` | Help |
+| `q` | Quit |
 
-Selecting an agent in the tree **links** all panels to show that agent's data.
+While the alert strip is open, `[` and `]` select an alert and `Enter` jumps to its process.
 
 ### Following the Active Process
 
@@ -324,30 +277,40 @@ Press `A`, or start with `rnix dashboard --follow`, to always show the process t
 
 ---
 
-## Step Recording
+## Stored Data
 
-The dashboard integrates with the Step Recording system. Each `reasonStep` is recorded as a `StepRecord` containing:
+The dashboard can show finished processes because Rnix keeps their data on disk, in a directory `steps/<uuid>/` below the data directory (`~/.local/share/rnix` by default, separate for each project):
 
-- Step number and timestamp
-- LLM messages and responses
-- Token count per step
-- Tool calls with inputs and results
-- Action type (tool_call, plan, spawn, complete, etc.)
-- Step summary
+| File | Content |
+|------|---------|
+| `steps.jsonl` | Reasoning steps: action, tool calls with inputs and results, tokens, response |
+| `events.jsonl` | Syscalls and system events |
+| `raw.jsonl` | Raw LLM requests and responses |
+| `ctx-profile.json` | Context composition for the heatmap |
+| `process-meta.json` | System prompt and tool definitions |
+| `proc-info.json` | Process details such as state, exit code, and token totals |
 
-Step records are persisted as NDJSON in `.rnix/data/steps/<uuid>/steps.jsonl` and can be browsed in the History view.
+See [Garbage Collection](/guide/process-resume#garbage-collection) for how long the data is kept.
 
 ---
 
 ## Offline Replay
 
-Load persisted recording files for offline analysis:
+Open a [recording](/guide/time-travel) in the dashboard. No daemon is needed:
 
 ```bash
-$ rnix dashboard --replay <record-id>
+rnix dashboard --load <record-id>
 ```
 
-Provides the same multi-pane view with full navigation through historical data, without needing a running daemon.
+| Key | Action |
+|-----|--------|
+| `Space` | Play / pause |
+| `[` / `]` | Slower / faster (0.5× to 8×) |
+| `,` / `.` | One event back / forward |
+| `0` / `$` | Start / end |
+| `q` | Quit |
+
+Operations on live processes, such as pausing or killing, are not available here.
 
 ---
 

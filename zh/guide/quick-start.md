@@ -23,7 +23,7 @@ Rnix 支持多种 LLM 提供商。默认提供商为 **DeepSeek**（通过 OpenA
 
 - **DeepSeek API**（默认）— 设置 `DEEPSEEK_API_KEY` 环境变量。模型：`deepseek-flash`
 - **Claude Code CLI** — `npm install -g @anthropic-ai/claude-code`，使用 `--provider claude` 切换
-- **Cursor CLI** — 需要设置 `CURSOR_API_KEY` 环境变量
+- **Cursor CLI** — 安装并登录 Cursor CLI，使用 `--provider cursor` 切换
 - **其他 OpenAI 兼容 API**（Ollama、Groq 等）— 运行 `rnix init` 后在 `~/.config/rnix/providers.yaml` 中配置
 
 ---
@@ -40,9 +40,9 @@ go install github.com/rnixai/rnix/cmd/rnix@latest
 
 ```bash
 $ rnix version
-rnix v0.15.0
+rnix v0.20.0
 commit:  cd9c568
-built:   2026-03-29T07:23:57Z
+built:   2026-12-26T07:23:57Z
 ```
 
 ### 初始化配置
@@ -51,8 +51,8 @@ built:   2026-03-29T07:23:57Z
 
 ```bash
 $ rnix init
-[init] created ~/.config/rnix/
-[init] created .rnix/
+initialized global config: /home/you/.config/rnix
+initialized project config: /home/you/my-project/.rnix
 ```
 
 这会创建全局配置目录 `~/.config/rnix/`（包含 `providers.yaml`、`agents/`、`skills/`）和项目级配置目录 `.rnix/`。
@@ -74,9 +74,9 @@ $ rnix -i "分析 ./README.md"
 你将看到类似以下的输出：
 
 ```
-[kernel] spawning PID 1 (deepseek/deepseek-flash)...
-[agent/1] reasoning step 1...
-[agent/1] reasoning step 2...
+[kernel] spawning PID 1 (uuid: …0a1b2c, deepseek/deepseek-flash)...
+[agent/1] step 1: /dev/fs → # Rnix  An operating system for AI agents...
+[agent/1] step 2: ## README.md 分析
 ══ Result ══════════════════════════════════════════════════════════════════════
   ## README.md 分析
 
@@ -90,13 +90,16 @@ $ rnix -i "分析 ./README.md"
 
 | 输出行 | 含义 |
 |--------|------|
-| `[kernel] spawning PID 1 (deepseek/deepseek-flash)...` | 内核正在创建智能体进程，分配 PID 1，使用 deepseek 提供商的 deepseek-flash 模型 |
-| `[agent/1] reasoning step 1...` | PID 1 的智能体正在执行第 1 步推理 |
+| `[kernel] spawning PID 1 (uuid: …0a1b2c, deepseek/deepseek-flash)...` | 内核正在创建智能体进程，分配 PID 1（UUID 只显示末 6 位），使用 deepseek 提供商的 deepseek-flash 模型 |
+| `[agent/1] step 1: /dev/fs → ...` | PID 1 的智能体完成了第 1 步：通过 `/dev/fs` 读取文件，箭头后是结果的开头 |
+| `[agent/1] step 2: ...` | 第 2 步得出了答案，显示答案的第一行 |
 | `══ Result ══...` | 双线边框内是智能体的最终输出结果 |
 | `[kernel] PID 1 exited(0)` | 进程正常退出（退出码 0） |
 | `deepseek/deepseek-flash` | 使用的 provider/model |
 | `tokens: 1024` | 本次执行消耗的 token 数量 |
 | `elapsed: 5.3s` | 总耗时 |
+
+PID 在多次运行之间持续递增，后面的命令请使用屏幕上（或 `rnix ps`）显示的 PID。
 
 ---
 
@@ -108,7 +111,7 @@ Agent 定义了智能体的身份和角色。通过 `--agent` 参数可以使用
 $ rnix -i "分析 ./cmd/rnix/main.go" --agent=code-analyst
 ```
 
-`code-analyst` 是 Rnix 内置的参考 Agent，专门用于分析代码质量、识别潜在问题并提供改进建议。它引用了 `code-analysis` Skill，拥有访问文件系统（`/dev/fs`）和 Shell（`/dev/shell`）的权限。
+`code-analyst` 是 Rnix 内置的参考 Agent，专门用于分析代码质量、识别潜在问题并提供改进建议。它引用了 `code-analysis` Skill，可以使用文件工具（`/dev/fs`）和 Shell（`/dev/shell`）。
 
 ### 选择 LLM 提供商
 
@@ -125,19 +128,19 @@ $ rnix -i "分析代码" --agent=code-analyst --provider=claude
 
 ```yaml
 models:
-  provider: cursor
-  preferred: gpt-4
+  provider: claude
+  preferred: sonnet
 ```
 
-优先级：`--provider` CLI flag > agent.yaml `models.provider` > 默认 `claude`
+优先级：`--provider` CLI flag > agent.yaml `models.provider` > `providers.yaml` 中的 `default_provider`（初始为 `deepseek`）
 
-你将看到类似以下的输出：
+用默认提供商运行 `code-analyst` 时，输出类似：
 
 ```
-[kernel] spawning PID 1 (deepseek/deepseek-flash)...
-[agent/1] reasoning step 1...
-[agent/1] reasoning step 2...
-[agent/1] reasoning step 3...
+[kernel] spawning PID 2 (uuid: …0d3e4f, deepseek/deepseek-flash)...
+[agent/2] step 1: /dev/fs → package main  import (...
+[agent/2] step 2: /dev/shell → ...
+[agent/2] step 3: ## 代码分析报告: cmd/rnix/main.go
 ══ Result ══════════════════════════════════════════════════════════════════════
   ## 代码分析报告: cmd/rnix/main.go
 
@@ -148,7 +151,7 @@ models:
   - **Info** — 全局变量较多，可考虑封装到结构体中
   - **Info** — 建议为 runRoot 添加更多错误分类处理
 ════════════════════════════════════════════════════════════════════════════════
-[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 2340 | elapsed: 12.5s
+[kernel] PID 2 exited(0) | deepseek/deepseek-flash | tokens: 2340 | elapsed: 12.5s
 ```
 
 > 💡 想了解 Agent 和 Skill 的设计原理？请参阅 [核心概念文档](/zh/guide/concepts) 中的"Agent 与 Skill"章节。
@@ -180,17 +183,13 @@ $ rnix strace 1
 ### 预期输出
 
 ```
-[strace] attached to PID 1 (state: running)
-[  0.013s] Open(flags=2, path="/dev/llm/claude") → 3    1ms  ← LLM 调用
-[  0.014s] Write(fd=3, size=1234) → <nil>    5.20s  ← 慢操作
-[  5.214s] Read(fd=3, length=1048576) → 892    2ms
-[  5.216s] Open(flags=2, path="/dev/fs/./README.md") → 4    1ms
-[  5.217s] Write(fd=4, size=56) → <nil>    0µs
-[  5.217s] Read(fd=4, length=1048576) → 2048    1ms
+[strace] attached to PID 1
+[  0.013s] Open(flags=2, path="/dev/llm/deepseek") → 3    1ms  ← LLM call
+[  5.214s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=1234) → <nil>    5.20s  ← slow op
+[  5.216s] Read(fd=3, length=1048576) → 892    2ms
+[  5.217s] Open(flags=0, path="/dev/fs/README.md") → 4    0µs
+[  5.218s] Read(fd=4, length=1048576) → 2048    1ms
 [  5.218s] Close(fd=4) → <nil>    0µs
-[  5.218s] Write(fd=3, size=3456) → <nil>    3.10s  ← 慢操作
-[  8.318s] Read(fd=3, length=1048576) → 1024    2ms
-[  8.320s] Close(fd=3) → <nil>    0µs
 [strace] detached from PID 1 (process exited)
 ```
 
@@ -198,13 +197,13 @@ $ rnix strace 1
 
 | Syscall 行 | 含义 |
 |------------|------|
-| `Open(path="/dev/llm/claude")` | 打开 LLM 推理设备 |
-| `Write(fd=3, size=1234)` | 向 LLM 发送推理请求（1234 字节） |
+| `Open(flags=2, path="/dev/llm/deepseek")` | 打开 LLM 推理设备 |
+| `Write(fd=3, model=..., size=1234)` | 向 LLM 发送推理请求（1234 字节） |
 | `Read(fd=3, ...)` | 读取 LLM 响应 |
-| `Open(path="/dev/fs/./README.md")` | 智能体请求读取文件（工具调用） |
+| `Open(flags=0, path="/dev/fs/README.md")` | 智能体请求读取文件（工具调用） |
 | `Close(fd=4)` | 关闭文件设备 |
-| `← LLM 调用` | 标注涉及 `/dev/llm/` 设备的操作 |
-| `← 慢操作` | 标注耗时超过 1 秒的操作（通常是 LLM 推理） |
+| `← LLM call` | 标注打开 `/dev/llm/` 设备的操作 |
+| `← slow op` | 标注耗时超过 1 秒的操作（通常是 LLM 推理） |
 
 > 💡 `<nil>` 表示操作成功且无返回值（类似其他语言中的 `null` 或 `void`）。
 
@@ -225,15 +224,14 @@ $ rnix ps
 输出示例：
 
 ```
-  PID   STATE     SKILL              TOKENS   ELAPSED
-─────   ─────────   ───────────────   ────────   ────────
-    1   running   code-analysis        456      3.2s
-    2   zombie    —                    123      1.1s
+  PID   STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   running     code-analysis                456   1s/4                3.2s
 
-1 active, 1 zombie, 2 total
+1 active, 1 total
 ```
 
-使用 `--json` 获取 JSON 格式输出，方便脚本处理：
+加 `-a` 可以同时显示已结束的历史进程。使用 `--json` 获取 JSON 格式输出，方便脚本处理：
 
 ```bash
 $ rnix ps --json
@@ -248,6 +246,7 @@ $ rnix ps --json
     "processes": [
       {
         "pid": 1,
+        "uuid": "019746a0-1234-7000-8000-0000000a1b2c",
         "ppid": 0,
         "state": "running",
         "intent": "分析 ./README.md",
@@ -277,11 +276,11 @@ $ rnix kill 1
 
 ### Daemon 无法启动
 
-如果 `rnix ps` 显示连接错误，daemon 可能卡住。强制重启：
+如果命令显示连接错误，daemon 可能卡住。重启它：
 
 ```bash
 $ rnix daemon stop
-$ rnix ps  # daemon 会在下次命令时自动重启
+$ rnix daemon start
 ```
 
 ### LLM 命令未找到
@@ -294,15 +293,15 @@ npm install -g @anthropic-ai/claude-code
 
 ### /dev/shell 权限被拒绝
 
-Skill 必须在 `allowed-tools` 中声明 shell 权限。检查 SKILL.md frontmatter 包含：
+Agent 引用的 Skill 声明了 `allowed-tools` 时，智能体只能使用其中列出的工具。如果它需要执行命令，请在 SKILL.md frontmatter 中加上 `Bash`：
 
 ```yaml
-allowed-tools: /dev/fs /dev/shell
+allowed-tools: Read Write Edit Glob Grep Bash
 ```
 
 ### 超时错误
 
-LLM 调用在配置的 `TimeoutMs` 后超时。可通过 `--max-steps` 调整，或检查到 LLM 提供商的网络连接。
+LLM 调用默认 5 分钟超时，CLI 类提供商为 15 分钟。可在 `providers.yaml` 中为该提供商设置 `timeout_sec`（秒），或检查到 LLM 提供商的网络连接。
 
 ---
 

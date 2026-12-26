@@ -8,7 +8,7 @@ All error types share a unified `ErrCode` classification code:
 |--------|-----|------|
 | `ErrTimeout` | `"TIMEOUT"` | Operation timed out |
 | `ErrNotFound` | `"NOT_FOUND"` | Resource does not exist (process, context, FD, device) |
-| `ErrPermission` | `"PERMISSION"` | Permission denied (e.g., writing to read-only /proc) |
+| `ErrPermission` | `"PERMISSION"` | Permission denied (e.g., writing to read-only /proc), or the LLM provider rejected the credentials |
 | `ErrInternal` | `"INTERNAL"` | Internal error (state anomaly, serialization failure, etc.) |
 | `ErrDriver` | `"DRIVER"` | Device driver error (LLM call failure, file read/write failure, etc.) |
 | `ErrInvalid` | `"INVALID"` | Invalid parameter (e.g., invalid signal value) |
@@ -16,7 +16,8 @@ All error types share a unified `ErrCode` classification code:
 | `ErrBrokenPipe` | `"BROKEN_PIPE"` | Write to a pipe with no live reader |
 | `ErrServiceUnavailable` | `"SERVICE_UNAVAILABLE"` | Transient driver/service failure during an in-flight call |
 | `ErrAlreadyMounted` | `"ALREADY_MOUNTED"` | Mount path is already in use |
-| `ErrResourceExhausted` | `"RESOURCE_EXHAUSTED"` | A resource limit (budget, capacity, quota) has been hit |
+| `ErrResourceExhausted` | `"RESOURCE_EXHAUSTED"` | A resource limit has been hit (budget, capacity, or an LLM context that is too long) |
+| `ErrRateLimit` | `"RATE_LIMIT"` | The LLM provider is rate-limiting, overloaded, or its quota is used up |
 | `ErrForceKilled` | `"FORCE_KILLED"` | Graceful SIGTERM timed out and the driver/transport escalated to SIGKILL |
 | `ErrDeviceDisconnected` | `"DEVICE_DISCONNECTED"` | Device (e.g., MCP child process) is known-disconnected; the call fast-fails |
 
@@ -34,7 +35,7 @@ type SyscallError struct {
 }
 ```
 
-**Formatted Output:** `[TIMEOUT] PID 1 Spawn: /dev/llm/claude (context deadline exceeded)`
+**Formatted Output:** `[TIMEOUT] PID 1 Write: /dev/llm/claude (context deadline exceeded)`
 
 **`Unwrap()` Support:** Implements the `errors.Unwrap` interface, supporting `errors.Is` and `errors.As` chained error checking.
 
@@ -66,6 +67,9 @@ type DriverError struct {
     Device string        // Device path
     Err    error         // Underlying error
     Code   types.ErrCode // Categorized error code
+
+    FailsParent       bool   // The calling process must end with a non-zero exit code
+    InterruptedIntent string // ID of an intent that was interrupted; it continues after resume
 }
 ```
 
@@ -73,7 +77,7 @@ type DriverError struct {
 
 **`Unwrap()` Support:** Yes
 
-**Error Code Propagation:** The VFS layer extracts the `Code` from `DriverError` via `errors.As` and propagates it to `VFSError`.
+**Error Code Propagation:** The VFS layer extracts the `Code` from `DriverError` via `errors.As` and propagates it to `VFSError`. Any other error gets the code `DRIVER`.
 
 ### 6.5 ContextError
 
@@ -81,7 +85,7 @@ Context-layer error.
 
 ```go
 type ContextError struct {
-    Op   string        // Operation name ("CtxAlloc", "CtxRead", "CtxWrite", "CtxFree")
+    Op   string        // Operation name ("CtxAlloc", "CtxRead", "CtxWrite", "CtxFree", ...)
     CID  types.CtxID   // Context ID
     Err  error         // Underlying error
     Code types.ErrCode // Categorized error code
@@ -102,12 +106,11 @@ type ContextError struct {
 | `ErrCode` | `string` | Error classification code |
 | `Signal` | `int` | Process signal |
 | `ProcessState` | `int` | Process state |
-| `UUID` | `uuid.UUID` | UUID v7 — globally unique process identifier across daemon restarts |
+| UUID | `string` | UUID v7 — globally unique process identifier across daemon restarts |
 | `TraceID` | `string` | Distributed trace identifier |
 | `SpanID` | `string` | Distributed trace span identifier |
-| `PGID` | `uint64` | Process group identifier |
 | `TID` | `uint64` | Thread identifier |
-| `CoID` | `uint64` | Coroutine identifier |
 
----
+### 6.7 Exit Codes
 
+For the exit codes of processes and of the `rnix` command, see the [CLI Reference](/reference/cli#process-exit-codes).

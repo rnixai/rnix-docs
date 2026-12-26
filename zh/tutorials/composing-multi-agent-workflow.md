@@ -29,8 +29,8 @@
 我们要构建一个代码审查工作流，包含三个阶段：
 
 1. **分析器（analyzer）** — 读取代码文件，输出代码质量分析
-2. **文档生成器（doc-gen）** — 基于分析结果，生成改进文档
-3. **质量检查器（checker）** — 检查分析和文档的质量
+2. **文档生成器（doc-gen）** — 基于分析结果，写出改进建议
+3. **质量检查器（checker）** — 检查这些建议的质量
 
 ### DAG 依赖关系
 
@@ -40,11 +40,11 @@ analyzer ──→ doc-gen ──→ checker
 
 `doc-gen` 依赖 `analyzer` 完成后才启动，`checker` 依赖 `doc-gen` 完成后才启动。这是一个简单的线性 DAG。
 
-Rnix Compose 的 DAG 调度引擎会自动解析依赖，按拓扑排序确定执行顺序。如果依赖图允许并行（比如 A 和 B 都依赖 C，则 A 和 B 可以并行执行），引擎会自动并行调度。
+Compose 在一个智能体依赖的智能体都完成后立即启动它。互不依赖的智能体同时运行：如果 A 和 B 都依赖 C，C 完成后两者一起启动。
 
 ### 准备 Agent
 
-你可以复用教程 1 中创建的 Agent，或者使用已有的 `code-analyst`。本教程使用内置的 `code-analyst` Agent 以及默认 Agent（无需额外创建）。
+本教程使用内置的 `code-analyst` Agent 以及默认 Agent，无需额外创建。
 
 ---
 
@@ -61,11 +61,11 @@ agents:
     intent: "分析 src/server.go 的代码质量"
     agent: "code-analyst"
   doc-gen:
-    intent: "基于分析结果生成改进建议文档"
+    intent: "基于分析结果写出改进建议"
     depends_on:
       analyzer: completed
   checker:
-    intent: "检查分析和建议的质量与完整性"
+    intent: "检查这些建议的质量与完整性"
     depends_on:
       doc-gen: completed
 ```
@@ -74,22 +74,22 @@ agents:
 
 | 字段 | 说明 |
 |------|------|
-| `version` | Compose 规范版本（当前为 `"1.0"`） |
+| `version` | 固定为 `"1.0"` |
 | `intent` | 工作流的整体意图描述 |
-| `model` | 全局默认模型（各 Agent 可覆盖） |
-| `agents` | Agent 定义映射表 |
+| `model` | 所有 Agent 的默认模型（各 Agent 可覆盖） |
+| `agents` | 节点名到节点的映射 |
 | `agents.<name>.intent` | 该 Agent 的执行意图 |
-| `agents.<name>.agent` | 指定使用的 Agent 定义（可选，默认使用通用 Agent） |
-| `agents.<name>.depends_on` | 依赖关系：`<上游agent名>: completed` |
+| `agents.<name>.agent` | 使用的 Agent 定义。不写时，若有与节点同名的 Agent 就用它，否则用默认 Agent |
+| `agents.<name>.depends_on` | 依赖关系：`<上游节点名>: completed` |
+
+写错的字段会报错。全部字段见 [Compose 编排](/zh/guide/compose#字段说明)。
 
 ### DAG 调度引擎工作原理
 
-Compose 引擎读取 `compose.yaml` 后：
-
-1. **解析依赖图** — 将所有 Agent 和 `depends_on` 关系构建为有向无环图（DAG）
-2. **拓扑排序** — 确定执行层级（无依赖的 Agent 在第一层，依赖它们的在第二层，以此类推）
-3. **层级并行** — 同一层级的 Agent 可并行执行
-4. **结果传递** — 上游 Agent 的输出注入下游 Agent 的上下文
+1. **解析依赖图** — `depends_on` 中有环或引用了不存在的节点会报错
+2. **就绪即启动** — 先启动没有依赖的 Agent，之后某个 Agent 的依赖全部完成就启动它
+3. **结果传递** — Agent 的系统提示词中包含其**直接**依赖的输出。这里 `checker` 能看到 `doc-gen` 的输出，但看不到 `analyzer` 的；需要时在它的 `depends_on` 中加上 `analyzer: completed`
+4. **失败后跳过** — 某个 Agent 失败时，依赖它的 Agent 会被跳过
 
 ---
 
@@ -99,28 +99,29 @@ Compose 引擎读取 `compose.yaml` 后：
 rnix compose up
 ```
 
-Compose 引擎启动工作流：
+第一行立即显示，其余在所有 Agent 结束后显示：
 
 ```
-compose | 代码审查工作流 | starting
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[layer 1/3] analyzer
-  PID 5 | code-analyst | running...
-  PID 5 | completed | 0 | 3.8s | 1,450 tokens ✓
+[compose] Starting orchestration: "代码审查工作流"
+[compose] [1/3] analyzer: done (0)
+[compose] [2/3] doc-gen: done (0)
+[compose] [3/3] checker: done (0)
+[compose] Orchestration complete
 
-[layer 2/3] doc-gen
-  PID 6 | default | running...
-  PID 6 | completed | 0 | 4.2s | 1,180 tokens ✓
+  Agent            Status     Exit   Tokens   Duration
+  ──────────────── ────────── ────── ──────── ────────
+  analyzer         done       0      1.4k     3.8s
+  doc-gen          done       0      1.2k     4.2s
+  checker          done       0      890      2.5s
 
-[layer 3/3] checker
-  PID 7 | default | running...
-  PID 7 | completed | 0 | 2.5s | 890 tokens ✓
+  Total: 3 agents | 3 succeeded | 0 failed | 0 skipped
+  Tokens: 3.5k | Duration: 10.5s
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-compose | completed | 3/3 agents | 10.5s | 3,520 tokens
+[checker]
+建议完整且正确。……
 ```
 
-每个 Agent 按 DAG 顺序依次执行，后续 Agent 自动获得上游 Agent 的输出作为上下文。
+最后显示的是没有其他 Agent 依赖的那些 Agent 的输出，这里是 `checker`。
 
 ---
 
@@ -132,24 +133,22 @@ compose | completed | 3/3 agents | 10.5s | 3,520 tokens
 rnix top
 ```
 
-你会看到一个 TUI（终端用户界面）实时显示所有进程的状态：
+你会看到运行中的进程列表：
 
 ```
-rnix top — 实时监控                           刷新: 1s
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID  STATE    AGENT         TOKENS   ELAPSED  INTENT
-5    running  code-analyst  1,200    2.3s     分析 src/server.go…
-6    created  default       0        -        基于分析结果生成…
-7    created  default       0        -        检查分析和建议…
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-进程: 3 | 运行中: 1 | 等待: 2 | 完成: 0
-Token 总量: 1,200 | 已用时: 2.3s
+rnix top — 1 active | Tokens: 1,200 | Up: 2.3s
+
+  PID   PPID  STATE     AGENT                 TOKENS  ELAPSED
+  ──────────────────────────────────────────────────────────────
+▸ 5     0     running   code-analysis          1,200     2.3s
+
+  [Enter: dashboard | K: kill | q: quit | ↑↓/jk: navigate]
 ```
 
-`rnix top` 会持续刷新，你可以实时观察：
-- 哪些 Agent 正在运行（`running`）
-- 哪些在等待依赖完成（`created`）
-- Token 消耗和执行时间
+列表每秒刷新两次。阅读时注意：
+- `AGENT` 列显示的是进程的 Skill
+- 只列出已启动的 Agent。`doc-gen` 和 `checker` 轮到时才出现
+- `Up` 是打开 `rnix top` 以来的时间
 
 按 `q` 退出 `rnix top`。
 
@@ -159,51 +158,56 @@ Token 总量: 1,200 | 已用时: 2.3s
 
 ### 查看 compose 完成输出
 
-`rnix compose up` 完成后会输出各 Agent 的执行摘要。要获取更详细的结果，可以使用 JSON 输出：
+要得到每个 Agent 的输出，使用 JSON 输出。这会重新运行一次工作流：
 
 ```bash
 rnix compose up --json
 ```
 
-JSON 输出包含每个 Agent 的完整结果：
+命令输出为一行，格式化后如下：
 
 ```json
 {
   "ok": true,
   "data": {
-    "intent": "代码审查工作流",
     "agents": [
-      {"name": "analyzer", "pid": 5, "exit_code": 0, "elapsed_ms": 3800, "tokens": 1450},
-      {"name": "doc-gen", "pid": 6, "exit_code": 0, "elapsed_ms": 4200, "tokens": 1180},
-      {"name": "checker", "pid": 7, "exit_code": 0, "elapsed_ms": 2500, "tokens": 890}
+      {"name": "analyzer", "status": "done", "exit_code": 0, "tokens_used": 1450, "elapsed_ms": 3800, "output": "..."},
+      {"name": "doc-gen", "status": "done", "exit_code": 0, "tokens_used": 1180, "elapsed_ms": 4200, "output": "..."},
+      {"name": "checker", "status": "done", "exit_code": 0, "tokens_used": 890, "elapsed_ms": 2500, "output": "..."}
     ],
-    "total_elapsed_ms": 10500,
-    "total_tokens": 3520
+    "summary": {
+      "total": 3,
+      "succeeded": 3,
+      "failed": 0,
+      "skipped": 0,
+      "total_tokens": 3520,
+      "total_elapsed_ms": 10500
+    }
   }
 }
 ```
 
 ### 查看推理日志
 
-用 `rnix log` 查看各智能体的推理过程：
+要在 Agent 运行时跟踪它的推理，从 `rnix top` 或 `rnix ps` 取得 PID：
 
 ```bash
-rnix log
+rnix log 5
 ```
 
-日志按时间和进程分组，展示每个 Agent 的推理步骤和决策过程。
+Agent 结束后改用 `rnix strace 5`，它也能显示记录下来的事件。`rnix ps -a` 会列出已结束的进程。
 
 ---
 
 ## 步骤六：清理
 
-如果工作流中途失败或需要停止，使用：
+已结束的 Agent 无需清理。要停止仍在运行的工作流，在它的终端按 Ctrl+C，或在另一个终端运行：
 
 ```bash
 rnix compose down
 ```
 
-这会终止所有 compose 启动的进程并清理资源。
+这会停止从同一个 compose 文件启动的进程，包括已挂起的。
 
 ---
 
@@ -214,77 +218,58 @@ rnix compose down
 对于简单的线性工作流，可以用管道语法代替 compose 文件：
 
 ```bash
-rnix -i 'spawn "分析 src/server.go" --agent=code-analyst | spawn "生成改进文档" | spawn "质量检查"'
+rnix -i 'spawn "分析 src/server.go" --agent=code-analyst | spawn "写出改进建议" | spawn "检查这些建议"'
 ```
 
-管道语法 `|` 将前一个 Agent 的输出自动注入为下一个 Agent 的 `[PIPE_INPUT]` 上下文。
+管道符 `|` 把前一个 Agent 的结果以 `[PIPE_INPUT]` 块的形式放在下一个 Agent 的意图前面。只显示最后一个结果。
 
-### 使用变量和环境传递
+### 使用变量
 
-结合 AgentShell 的环境变量，让工作流更灵活：
+脚本可以使用变量，例如只在一处修改目标文件：
 
 ```bash
 rnix -i '
 export TARGET=./src/server.go
-spawn "分析 $TARGET 的代码质量" --agent=code-analyst | spawn "生成改进文档"
+spawn "分析 ${TARGET} 的代码质量" --agent=code-analyst | spawn "写出改进建议"
 '
 ```
 
-或在 `compose.yaml` 中使用 environment：
-
-```yaml
-agents:
-  analyzer:
-    intent: "分析代码质量"
-    agent: "code-analyst"
-```
+Compose 文件没有变量，请把值直接写进 `intent`。
 
 ### 使用 if/else 条件分支
 
-当分析发现问题时生成修复方案，否则输出通过报告：
+较长的脚本适合放在文件里。将以下内容保存为 `review.ash`：
 
-```
-result = spawn "分析 src/server.go" --agent=code-analyst
-if $result.exitcode == 0
-  spawn "生成通过报告"
+```bash
+review = spawn "审查 src/server.go，最后一行只回答 PASS 或 FAIL" --agent=code-analyst --result-last-line
+if $review == PASS
+  spawn "为 src/server.go 写一段简短的通过说明"
 else
-  spawn "生成修复方案" on-error spawn "记录分析失败"
+  spawn "为 src/server.go 中的问题写一份修复方案" on-error spawn "说明为什么没能写出方案"
 end
 ```
 
-AgentShell 支持完整的控制结构：
-- **`if/else/end`** — 根据上游结果条件分支
-- **`on-error`** — 内联错误处理（失败时自动执行备选操作）
-- **变量赋值** — `result = spawn "..."` 捕获执行结果
-- **属性访问** — `$result.exitcode` 访问退出码
-
-### rnix compose down
-
-如果工作流中有残留进程（比如某个 Agent 挂起），用 `compose down` 强制清理：
+运行：
 
 ```bash
-rnix compose down
+rnix run review.ash
 ```
+
+- **`if/else/end`** — 根据结果分支
+- **`--result-last-line`** — 只保留回答的最后一行，便于比较
+- **变量赋值** — `review = spawn "..."` 保存结果；`$review.exitcode` 是退出码
+- **`on-error`** — 该 Agent 失败时运行另一个
+
+循环、函数和并行执行见 [AgentShell](/zh/guide/agentshell)。
 
 ---
 
 ## 下一步
 
-恭喜！你已经掌握了 Rnix 的三大核心技能：
-
-1. **编写 Skill 和 Agent** — 创建可复用的智能体能力
-2. **调试问题** — 用 strace 追踪和定位错误
-3. **编排工作流** — 用 Compose 和管道组合多智能体协作
-
-### 进阶学习
-
-- [核心概念文档](/guide/concepts) — 深入理解 Rnix 的 OS 设计哲学
-- [参考手册](/reference/) — 查阅所有 Syscall、VFS 路径、CLI 命令的完整定义
-- [教程 1：编写第一个 Skill](/tutorials/writing-first-skill) — 回顾 Skill 编写细节
-- [教程 2：调试第一个 bug](/tutorials/debugging-first-bug) — 回顾调试技巧
+- [教程 4：观察智能涌现](/zh/tutorials/observing-emergence) — 观察干细胞分化、声誉和协同
+- [Compose 编排](/zh/guide/compose) — Token 预算、工具限制、SLA 和恢复失败的节点
 
 ## 相关文档
 
-- [核心概念](/guide/concepts) — 进程、VFS、Skill 的心智模型
-- [参考手册：CLI 命令参考](/reference/) — compose up/down、top、log 的完整参数说明
-- [参考手册：IPC 架构](/reference/) — Compose 引擎的内部通信机制
+- [核心概念](/zh/guide/concepts) — 进程、VFS、Skill 的心智模型
+- [CLI 参考](/zh/reference/cli) — compose、top、log 的全部参数

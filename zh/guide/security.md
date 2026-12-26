@@ -1,22 +1,96 @@
 # 安全与自愈
 
-Rnix 实现了一套自适应免疫安全系统，持续监控智能体行为、检测异常、维护威胁记忆，并通过能力迁移实现自愈。
+Rnix 限制智能体能访问的范围，监视智能体的异常行为，并能把失败的任务交给相似的智能体。
+
+---
+
+## 工具与设备限制
+
+- Skill 的 `allowed-tools` 限制使用它的智能体可用的工具和设备。见 [Agent 与 Skill](/zh/guide/agents-and-skills)。
+- `rnix --tools` 和 compose 文件中的 `tools` 字段可以进一步缩小单个智能体的工具范围。
+- 子进程的权限不会超过父进程：它的限制始终与父进程的限制取交集。
+- 为某个进程挂载的 MCP 服务器，其他进程不能使用。
+
+被拒绝的调用会向智能体返回 `PERMISSION` 错误。
+
+::: warning 适用范围
+这些限制以及下面的文件、命令和网络规则，适用于 Rnix 自己的工具。CLI 提供商（`claude-cli`、`codex-cli`、`cursor-cli`、`qwen-cli`）运行的是外部 CLI 的工具，遵循该 CLI 自己的权限设置。
+:::
+
+---
+
+## 文件访问
+
+| 规则 | 适用工具 |
+|------|----------|
+| 不能读取凭据目录和文件，如 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.kube`、`~/.config/gcloud`、`~/.config/gh`、`~/.netrc` 和 `~/.git-credentials` | `Read`、`Glob`、`Grep` |
+| 不能读取 Rnix 全局配置，其中的 `skills/` 和 `agents/` 除外 | `Read`、`Glob`、`Grep` |
+| 不能读取宿主机的 `/proc` | `Read`、`Glob`、`Grep` |
+| 只能写入工作目录内的文件，写入前先解析符号链接 | `Write`、`Edit` |
+| 不能写入 `.rnix/`（compose 文件除外）、`.git/hooks` 和 `.git/config` | `Write`、`Edit` |
+
+这些规则只覆盖文件工具。`Bash` 执行的命令拥有运行 daemon 的用户的权限。
+
+---
+
+## Shell 命令
+
+`Bash` 会拒绝可能误伤机器的命令，例如删除 `/` 或主目录、格式化或覆盖磁盘、关机、fork 炸弹，以及把下载内容直接交给 shell 执行。
+
+这项检查用于防止误操作，不是安全边界。要限制智能体，就不要给它 `Bash`。
+
+---
+
+## 网络访问
+
+`WebFetch` 不访问本机和内网地址。检查的是实际连接的地址，因此指向内网地址的公网域名同样会被拒绝。需要访问内网时，在全局 `~/.config/rnix/config.yaml` 中设置并重启 daemon：
+
+```yaml
+web:
+  allow_private_network: true
+```
+
+即使开启，链路本地地址仍然禁止访问。项目自己的配置不能改变这项设置。
+
+---
+
+## API Key 与数据
+
+- 智能体启动的程序（`Bash` 和 MCP 服务器）拿不到 Rnix 使用的 API key。MCP 服务器需要 key 时，在它的 `env` 中用 `${NAME}` 显式传入。
+- 项目的 `providers.yaml` 不能把全局配置使用的 key 发往全局配置没有用过的地址。项目自己 `.env` 文件中的 key 不受限制。
+- 进程数据保存在只有当前用户可读的文件中（`0600`，目录 `0700`）。
+
+---
+
+## Spawn 安全
+
+智能体用 `Agent` 工具创建子进程时，有两条规则保障进程树的安全：
+
+**限制会继承。** 子进程的设备和工具始终是父进程的子集，智能体无法靠启动助手来获取自己被拒绝的资源。
+
+**深度有上限。** 每次 `Agent` 调用深入一层，最多到 `MaxSpawnDepth`（4）。超过后调用会被拒绝：
+
+```
+spawn rejected: maximum spawn depth 4 reached (current depth 4). Child processes inherit your device restrictions and cannot gain new permissions by spawning deeper. Use complete to report your results with the devices you have
+```
+
+**反复失败会停止进程。** 连续 3 次同类工具错误（超时为 8 次），或不同种类的错误累计 6 次后，进程会结束，避免不断失败的智能体一直运行。
 
 ---
 
 ## 免疫系统配置
 
-免疫系统**默认启用，以 warn-only（观测）模式运行**。它监控智能体行为并记录异常，但不挂起进程。这提供了零干扰的被动安全感知。
+免疫系统学习每个智能体的正常行为，并报告偏离正常行为的进程。它**默认启用，以 warn-only 模式运行**：只记录异常，进程继续运行。
 
-要切换到**执行模式**（检测到异常时自动挂起进程）或完全禁用：
+要自动挂起异常进程，在全局配置中关闭 `warn_only` 并重启 daemon：
 
 ```yaml
-# .rnix/config.yaml
+# ~/.config/rnix/config.yaml
 immune:
-  enabled: true               # 默认: true
-  warn_only: false            # 默认: true — 设为 false 启用自动挂起
-  deviation_threshold: 3.0    # 距离基线的标准差（默认：3.0）
-  min_samples: 5              # 异常检测激活前的最小样本数
+  enabled: true
+  warn_only: false            # 发现异常时挂起
+  deviation_threshold: 3.0
+  min_samples: 5
 ```
 
 ### 配置字段
@@ -24,151 +98,142 @@ immune:
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `enabled` | `bool` | `true` | 启用或禁用免疫系统 |
-| `warn_only` | `bool` | `true` | 观测模式：检测并记录异常，但不挂起进程 |
-| `deviation_threshold` | `float` | `3.0` | 触发异常的标准差阈值 |
-| `min_samples` | `int` | `5` | 检测开始前的最小行为样本数 |
-| `min_migration_similarity` | `float` | `0.5` | 能力迁移的最小相似度阈值 |
+| `warn_only` | `bool` | `true` | 只记录异常，不挂起进程 |
+| `deviation_threshold` | `float` | `3.0` | 高出均值多少个标准差视为异常 |
+| `min_samples` | `int` | `5` | 开始检测前需要的成功运行次数（至少 2） |
+| `reinforcement_threshold` | `int` | `5` | 协作路径达到多少次交互后标记为强化 |
+| `min_migration_similarity` | `float` | `0.3` | 能力迁移的最小相似度（0–1） |
 | `threat_ttl_days` | `int` | `30` | 启动时丢弃早于该天数的威胁签名；`0` = 永不过期 |
-| `max_threats` | `int` | `500` | 威胁签名保存上限（保留最新的）；`0` = 不设上限 |
+| `max_threats` | `int` | `500` | 每个项目的威胁签名保存上限（保留最新的）；`0` = 不设上限 |
 
 ### 运行模式
 
 | 模式 | `enabled` | `warn_only` | 行为 |
 |------|-----------|-------------|------|
-| **观测模式**（默认） | `true` | `true` | 监控、记录异常、持久化威胁签名——不挂起进程 |
-| **执行模式** | `true` | `false` | 监控 + 自动挂起异常进程（SIGPAUSE） |
-| **禁用** | `false` | — | 不监控，IPC 方法返回空状态 |
+| **观测模式**（默认） | `true` | `true` | 监控，记录异常和威胁签名，不挂起进程 |
+| **执行模式** | `true` | `false` | 同时挂起异常进程及其后代（SIGPAUSE） |
+| **禁用** | `false` | — | 不监控 |
 
-在观测模式下，`rnix immune status` 显示 `Mode: warn-only`，异常被记录但进程继续运行。
+免疫系统属于默认的 `full` [Feature Profile](/zh/guide/configuration)。`baseline`、`core` 和 `adaptive` 会关闭它。
 
 ---
 
 ## 免疫守护进程
 
-**免疫守护进程（Immune Daemon）** 持续监视所有智能体的行为模式。由于默认启用，每个智能体进程从首次运行起即被监控。
-
 ### 行为基线
 
-系统根据历史执行数据，为每个 Agent 模板构建**正常行为画像（Normal Profile）**：
+系统按项目、按 Agent 模板，根据以往成功的运行建立行为画像：
 
-| 指标 | 基线示例 |
-|------|---------|
-| Syscall 频率 | Open: 5-15/step，Write: 3-10/step |
-| 资源访问模式 | /dev/fs: 80%，/dev/shell: 20% |
-| Token 消耗速率 | 200-500 tokens/step |
-| 执行时长 | 每个推理步骤 2-8 秒 |
+| 指标 | 用途 |
+|------|------|
+| 每次运行中各 syscall 的调用次数（均值、标准差、最大值） | 异常检测 |
+| Token 速率和运行时长 | 显示在 `rnix immune status` 中 |
+
+只统计进程自己发起的调用，如 `Open`、`Write` 和 `Spawn`。失败的运行不计入。没有指定 Agent 的进程不建立画像。
 
 ### 异常检测
 
-当智能体的行为偏离基线超过阈值时：
+进程运行时，它的调用次数会与画像比较。告警需要同时满足三个条件：
 
-- 异常高频的文件写入
-- 非预期的 shell 命令模式
-- Token 消耗激增
-- 访问异常的 VFS 路径
+- 次数高于 `均值 + 3σ`（`deviation_threshold`）
+- 次数高于 5
+- 次数超过基线中出现过的最大值的 1.5 倍
 
-在**观测模式**（默认）下，免疫守护进程记录 `AnomalyAlert` 并持久化 `ThreatSignature`，但进程继续运行。在**执行模式**下，告警触发 `SIGPAUSE` 挂起进程。
+告警之后，同一 syscall 的次数翻倍才会再次报告。
 
-### 威胁记忆（抗体记忆）
+### 威胁记忆
 
-已识别的异常行为模式会按项目记录到威胁记忆库中。已知签名只会给告警**加标注**（`matches known threat <id>`），不会单独触发告警：每条告警都必须先通过针对本次运行的统计检验，因此学过一次的签名不会在正常行为上反复报警。
+每种新的异常会按项目保存为威胁签名。已知签名只会给告警**加标注**（`matches known threat <id>`），不会单独触发告警。
 
-告警需要同时满足三个条件：计数高于 `均值 + 3σ`、高于最低下限 5、并且超过基线中出现过的最大值的 1.5 倍。这样避免了纯 σ 检验在稀有但正常的 syscall 和长任务上产生的误报。
+daemon 启动时会清理威胁记忆：去除重复项，并应用 `threat_ttl_days` 和 `max_threats`。
 
-威胁库在启动时清理（去重，并应用 `threat_ttl_days` 和 `max_threats`）。签名是从误报中学来的，可用 `rnix immune forget <template> [--metric <syscall>]` 删除，`--all` 清空全部。没有 agent 模板的进程不建立行为档案。
+### 命令
 
 ```bash
 $ rnix immune status
+Immune Daemon: running (uptime: 2h15m)
 Mode: warn-only
-  Monitoring: 5 processes
-  Alerts: 1 active
-    PID 7: unusual /dev/shell frequency (23/step, baseline: 5-10)
-  Suspended: 0 processes
-  Threat memory: 3 entries
-    #1: rapid-file-enumeration (detected 2026-03-10)
-    #2: shell-injection-pattern (detected 2026-03-12)
-    #3: excessive-token-drain   (detected 2026-03-13)
+Security: 1 alerts
+Profiles: 2
+Active Monitors: 3
+Threat Memory: 1 signatures
+
+AGENT TEMPLATE       SAMPLES  TOKEN RATE (avg)  DURATION (avg)  LAST UPDATED
+code-analyst              12           85.3 tok/s         42.1s  2026-03-10
+doc-writer                 8           60.7 tok/s          1.5m  2026-03-12
+
+ALERTS (1):
+  PID 7: syscall_freq - Open count 40 exceeds baseline 8.0 by 5.0x (2026-03-13 10:42:07)
+    Actions: rnix immune resume 7 | rnix kill 7
 ```
 
----
-
-## Spawn 安全
-
-当智能体使用 `spawn` 工具创建子进程时，两道内核级守卫保障进程树的安全：
-
-**权限继承是单调的。** 子进程的 `AllowedDevices` 始终是父进程的子集——spawn 一个子进程永远无法**获得**父进程所不具备的能力。这堵死了「派生一个助手去获取被拒设备」的提权路径。
-
-**递归有深度上界。** 既然子进程无法通过被 spawn 而获得新权限，那么一个不断派生子进程去「获取」缺失设备的 LLM 本会无限递归下去。内核将 LLM 可达的进程树深度上限设为 **`MaxSpawnDepth`（4）**。超过该上限的 `spawn` 会被确定性地拒绝：
-
-```
-spawn rejected: maximum spawn depth 4 reached (current depth 4).
-Child processes inherit your device restrictions and cannot gain new
-permissions by spawning deeper. Use complete to report your results
-with the devices you have.
+```bash
+rnix immune resume <pid>                       # 恢复被挂起的进程并清除告警
+rnix immune forget <template>                  # 删除一个 Agent 的签名
+rnix immune forget <template> --metric <name>  # 删除一个 syscall 的签名
+rnix immune forget --all                       # 删除全部签名
 ```
 
-只有 LLM 发起的 `spawn` 调用才累积深度——`rnix resume`、`compose`、Supervisor 重启以及 CLI 启动的进程都从深度 0 开始，不受影响。在上限处的反复拒绝会喂给熔断器（fingerprint `INTERNAL|spawn`），因此失控的智能体会解开自己的调用链，而非空转。
+如果签名是从误报中学来的，用 `forget` 删除。
 
 ---
 
 ## 能力迁移
 
-当智能体失败且 Supervisor 重启也失败时，系统可以将**未完成的任务迁移**给相似的智能体。
+受监管的子进程超过 supervisor 的重启上限时，它的任务可以交给相似的智能体。此功能需要启用免疫系统。
+
+1. Rnix 查找与失败智能体的相似度不低于 `min_migration_similarity` 的智能体
+2. 候选者按相似度（60%）和[声誉](/zh/guide/token-economy)（40%）排序
+3. 用相同的意图启动最合适的候选者。失败进程的对话不会转移
+
+随后 supervisor 记录 `SupervisorMigration` 事件并继续运行。没有合适的智能体时，supervisor 停止其余子进程并退出。
 
 ### 相似度矩阵
 
-系统基于 Skill 重叠度和协作历史，维护一个**能力相似度矩阵**：
+相似度由 Skill 重叠度（70%）和协作频率（30%）组成。只比较曾带着 Skill 运行过的智能体：
 
-```
-              code-analyst  security-scanner  doc-writer
-code-analyst      1.00          0.72            0.35
-security-scan     0.72          1.00            0.20
-doc-writer        0.35          0.20            1.00
-```
+```bash
+$ rnix immune similarity code-analyst
+Capability Similarity for "code-analyst":
 
-当 `security-scanner` 超出重试上限时，其剩余任务可以迁移给 `code-analyst`（相似度：0.72），通过部分上下文传输继续执行。迁移受门控约束——只有当替代智能体在相似度矩阵中展现出可测量的净提升时才会触发，防止盲目切换导致质量退化。
+AGENT                SIMILARITY       SKILL
+security-scanner           0.65        0.50
+doc-writer                 0.35        0.50
+```
 
 ---
 
 ## 协作拓扑
 
-系统自动识别和记录**强化路径**——频繁使用的协作模式：
+Rnix 记录哪些智能体互相启动、哪些互相发送消息：
 
 ```bash
 $ rnix topology
-Agent Collaboration Topology:
-  code-analyst ──(spawn: 47)──→ security-scanner
-  code-analyst ──(pipe: 23)──→ doc-writer
-  security-scanner ──(msg: 12)──→ code-analyst
+Collaboration Topology (3 agents, 2 edges)
 
-  Reinforced paths (auto-optimized):
-    ★ code-analyst → security-scanner → doc-writer (review pipeline)
+NODES:
+AGENT                REPUTATION  CONNECTIONS
+code-analyst               0.82            2
+doc-writer                 0.75            1
+security-scanner           0.90            1
 
-  Capability overlap:
-    code-analyst ↔ security-scanner: 72% (high substitutability)
+EDGES:
+FROM                 TO                   SPAWN  MSG  TOTAL  REINFORCED
+code-analyst         security-scanner         6    1      7  *
+code-analyst         doc-writer               2    0      2
+
+REINFORCED PATHS (1):
+  code-analyst -> security-scanner (7 interactions)
 ```
 
-协作数据从生产级 syscall 自动采集——`spawn` 事件记录父→子边，IPC `msg` 事件记录对等通信边——以真实使用遥测数据填充拓扑。高频协作路径**可用于运维洞察**——拓扑作为可观测性工具，展示哪些智能体组合使用最多。
-
----
-
-## 神经可塑性
-
-当 Compose 工作流中的智能体失败时，系统表现出**神经可塑性**——通过替代路径重新路由任务：
-
-1. **检测** — Supervisor 识别出持续性失败
-2. **评估** — 查询相似度矩阵寻找替代者
-3. **迁移** — 将任务上下文转移给替代智能体
-4. **强化** — 如果迁移成功，则加强该替代路径
-
-这模拟了生物神经可塑性：当一条通路失效时，系统会加强替代通路。
+边没有方向：每对智能体只列一次，按字母顺序排列。达到 `reinforcement_threshold` 次交互后，路径会标记为强化。拓扑用于观察，这些计数也会计入相似度矩阵。
 
 ---
 
 ## 相关文档
 
-- [智能涌现](/zh/guide/emergence) — 免疫学习与神经可塑性如何产生涌现智能
+- [智能涌现](/zh/guide/emergence) — 这些机制如何协同工作
 - [监控与 Supervisor](/zh/guide/monitoring) — 进程监控和重启策略
-- [Token 经济](/zh/guide/token-economy) — 预算池和声誉
+- [Token 经济](/zh/guide/token-economy) — 预算和声誉
 - [自主智能体](/zh/guide/autonomous-agents) — 统一推理循环
 - [Compose 编排](/zh/guide/compose) — 多智能体 DAG 工作流

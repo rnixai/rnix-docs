@@ -1,8 +1,8 @@
 # Intelligence Emergence
 
-Rnix is not just an agent runtime — it is a system designed for **intelligence emergence**. Individual mechanisms (stem cell differentiation, reputation, synergy, immune monitoring, collaboration topology) interact to produce behaviors that no single mechanism could achieve alone.
+In Rnix, several simple mechanisms (stem cell differentiation, reputation, synergy, immune monitoring, collaboration topology) record what processes do. Some of these records influence later decisions, so the system adapts to your work over time.
 
-This document explains the emergent architecture: how simple, local feedback loops combine to create system-level intelligence.
+This page explains how they fit together, and which of them only observe.
 
 ---
 
@@ -10,72 +10,45 @@ This document explains the emergent architecture: how simple, local feedback loo
 
 ```
 ┌─────────────────────────────────────────────────┐
-│          Emergent Behaviors                     │
+│          Effects                                │
 │  Natural selection · Memory acceleration        │
 │  Neuroplasticity · Self-monitoring              │
 ├─────────────────────────────────────────────────┤
 │          Feedback Loops                         │
-│  Reputation → Stem Match re-ranking             │
-│  Synergy → Skill combination priority           │
-│  Immune → Threat memory accumulation            │
-│  Topology → Collaboration pattern telemetry     │
+│  Skill success rate → Stem Match re-ranking     │
+│  DiffMemory → skill recall                      │
+│  Similarity + Reputation → migration target     │
+│  Immune → behavior profiles                     │
 ├─────────────────────────────────────────────────┤
 │          Core Mechanisms                        │
-│  Stem Cell    │ Reputation  │ Synergy Matrix    │
-│  Differentiation │ System   │                   │
-│  DiffMemory   │ Immune     │ Collaboration      │
-│  Lineage      │ Daemon     │ Topology           │
+│  Stem Cell       │ Reputation │ Synergy Matrix  │
+│  Differentiation │            │                 │
+│  DiffMemory      │ Immune     │ Collaboration   │
+│  Lineage         │ Daemon     │ Topology        │
 ├─────────────────────────────────────────────────┤
 │          Foundation                             │
 │  Process Model · VFS · Unified Reasoning Loop   │
 └─────────────────────────────────────────────────┘
 ```
 
-Each layer builds on the one below. The foundation provides the process runtime; core mechanisms add specific capabilities; feedback loops connect mechanisms into cycles; emergent behaviors arise from these cycles running over time.
+Each layer builds on the one below: the foundation runs the processes, the core mechanisms record what they do, and the feedback loops use these records for later decisions.
 
 ---
 
 ## Feature Profiles & Ablation
 
-Feature profiles map directly to the emergence stack layers, enabling controlled ablation experiments. Each profile activates capabilities up to a specific layer:
+Feature profiles switch these capabilities on and off, so you can compare how the same task runs with and without them:
 
-```
-┌─────────────────────────────────────────────────┐
-│          Emergent Behaviors                     │  ← full only (immune)
-├─────────────────────────────────────────────────┤
-│          Feedback Loops                         │  ← adaptive (stem_matcher, diff_memory,
-│          Reputation → Stem Match re-ranking     │     specialize, replan, discover_skill)
-│          Synergy → Skill combination priority   │
-├─────────────────────────────────────────────────┤
-│          Core Mechanisms                        │  ← core (planning, spawn, compaction)
-├─────────────────────────────────────────────────┤
-│          Foundation                             │  ← baseline (VFS + LLM only)
-│          Process Model · VFS · Reasoning Loop   │
-└─────────────────────────────────────────────────┘
-```
-
-| Profile | Stack Layers Active | What It Measures |
+| Profile | Capabilities | What You Can Compare |
 |---------|-------------------|------------------|
-| `baseline` | Foundation only | Lower bound — raw LLM + VFS device performance |
-| `core` | Foundation + Core Mechanisms | Contribution of planning, subprocess spawning, and context compaction |
-| `adaptive` | Foundation + Core + Feedback Loops | Contribution of runtime learning, skill acquisition, and path re-planning |
-| `full` | All layers | Complete system with immune monitoring (the default) |
+| `baseline` | Reasoning loop and tools only | Lower bound |
+| `core` | + planning, child processes, compaction | The effect of planning, spawning and context compaction |
+| `adaptive` | + replanning, loading and searching skills, automatic skill matching, DiffMemory | The effect of choosing skills at runtime |
+| `full` | + immune monitoring | The complete system (the default) |
 
-### Ablation Evaluation Matrix
+To compare them, run the same task under each profile and look at the result, tokens and time. Use the `custom` profile to switch single capabilities. The profile is read when the daemon starts, so restart the daemon after changing it.
 
-A single evaluation run across all four profiles quantifies each layer's incremental value:
-
-```
-Task × Profile × Model → Score
-
-Example:
-  "Analyze kernel/kernel.go" × baseline × deepseek → 42
-  "Analyze kernel/kernel.go" × core     × deepseek → 67  (+25 from planning/spawn)
-  "Analyze kernel/kernel.go" × adaptive × deepseek → 81  (+14 from feedback loops)
-  "Analyze kernel/kernel.go" × full     × deepseek → 83  (+2 from immune)
-```
-
-The delta between adjacent profiles reveals the marginal contribution of each emergence layer. Use `custom` mode for finer-grained experiments — e.g., enabling `diff_memory` alone to isolate memory acceleration from other adaptive mechanisms.
+Reputation and synergy results are recorded under every profile.
 
 See [Feature Profiles](/guide/configuration#feature-profiles) for configuration details and the preset matrix.
 
@@ -85,64 +58,58 @@ See [Feature Profiles](/guide/configuration#feature-profiles) for configuration 
 
 ### 1. Natural Selection
 
-Skill combinations that produce better results are gradually preferred for future tasks.
+Skills that lead to better results are preferred for future tasks.
 
-**Mechanism chain:**
-- Agent completes a task → `RecordResult` updates reputation → `RecordCombo` updates synergy matrix
-- Next intent arrives → StemMatcher proposes skills → reputation + synergy re-rank the candidates
-- High-performing combinations rise; low-performing ones recede
+- When a process ends, its skills, its success (exit code 0) and its tokens are recorded in the synergy matrix
+- When a new intent matches several skills, their order depends on how well they match and on how often each one succeeded **on its own**
+- At most 3 skills are loaded, so a skill with a poor record can be left out
 
-**Guard against lock-in:** An ε-exploration parameter ensures that novel, untested skill combinations still get tried, preventing premature convergence.
+**Guard against lock-in:** in 10% of the cases the record is ignored and only the match counts, so other skills still get a chance.
+
+The success rates of skill combinations are only shown, by `rnix synergy list`. They do not change the selection.
 
 ### 2. Memory Acceleration
 
-Repeated intents are served faster through differentiation memory.
+A repeated intent gets the same skills again without matching.
 
-**Mechanism chain:**
-- First encounter: full StemMatcher keyword scan → match → record intent→skills mapping in DiffMemory
-- Second encounter: DiffMemory lookup → instant recall, skip matching computation
-- DiffMemory persists as append-only JSON Lines files, surviving daemon restarts
+- The first time, the skills are matched by keyword and the mapping from intent to skills is stored in DiffMemory
+- If the agent loads more skills while running, they are added to the mapping, as long as there are no more than 6
+- The next time the same words are used in the same project, the stored skills are loaded directly
 
-**Persistence details:**
-- Each learned mapping is appended to `diffmemory.jsonl` immediately on record (within write lock)
-- On daemon startup, the file is replayed into the in-memory map (last-wins upsert for duplicate intents)
-- Corrupt lines are skipped with a warning — startup never fails due to partial corruption
-- Hit counts persist across restarts, preserving the reputation signal accumulated over time
+**Storage:** each mapping is appended to `~/.local/share/rnix/diffmemory/diffmemory.json` (one JSON object per line) and read again when the daemon starts. Damaged lines are skipped with a warning.
 
-**Staleness validation:** On lookup, the current number of available skills is compared against the stored `available_count`. If they differ (skills were added or removed), the cached mapping is treated as a miss, forcing a fresh StemMatcher scan that produces an up-to-date mapping.
+**Staleness:** if the number of available skills has changed since the mapping was stored, it is ignored and the intent is matched again.
 
-**Capacity management:** LRU eviction (by lowest hit count, then oldest timestamp) keeps the memory bounded while retaining the most valuable mappings.
+**Capacity:** 256 mappings. When it is full, the one with the fewest uses is dropped, the oldest first.
 
 ### 3. Neuroplasticity
 
-When an agent fails, the system can reroute tasks through alternative paths.
+When a supervised agent keeps failing, another agent can take over its task.
 
-**Mechanism chain:**
-- Supervisor detects persistent failure → restart limit exhausted
-- Similarity matrix identifies substitute agents (Jaccard similarity on skill sets)
-- Migration is **gated**: only triggers when the substitute demonstrates measurable improvement
-- If migration succeeds, the alternative path is reinforced in the collaboration topology
+- A [supervisor](/guide/monitoring) restarts the failed agent until its restart limit is reached
+- It then looks for a similar agent: similarity is 70% shared skills and 30% cooperation in the past, and must be at least 0.3
+- Candidates are ranked by similarity (60%) and [reputation](/guide/token-economy) (40%)
+- The best one is started with the same intent. If it succeeds, the supervisor goes on instead of shutting down
+
+Processes without a supervisor are not migrated. `rnix immune similarity <agent>` shows the similar agents.
 
 ### 4. Passive Immune Learning
 
-The immune system builds behavioral knowledge without interfering with normal operation.
+The immune system learns how each agent normally behaves and reports unusual behavior.
 
-**Mechanism chain:**
-- Immune Daemon (enabled by default, warn-only) observes every process
-- Behavioral samples accumulate → Normal Profile builds per agent template
-- Anomalies detected → `AnomalyAlert` logged + `ThreatSignature` persisted
-- Next occurrence of the same pattern → instant recognition (antibody memory)
-- Learning period safety: fewer than 5 samples → no detection (avoids false positives on first runs)
+- The Immune Daemon is enabled by default and only warns
+- After 5 successful runs of an agent in a project it has a profile; before that nothing is reported
+- An alert is raised when a process makes one kind of call unusually often: more than the average plus 3 standard deviations, more than 5 times, and more than 1.5 times the highest count seen so far
+- The pattern is stored as a threat signature. If it appears again, the alert mentions the known signature
+- In enforce mode (`immune.warn_only: false`) the process is suspended
 
 ### 5. Collaboration Discovery
 
-The system automatically discovers which agent combinations work well together.
+`rnix topology` shows which agents work together.
 
-**Mechanism chain:**
-- Production syscalls feed the topology: `spawn` records parent→child edges, IPC `msg` records peer edges
-- Typed cooperation records accumulate: spawn, pipe, message — each tracked separately
-- High-frequency paths become visible in `rnix topology` output
-- Operational insight: identify bottlenecks, redundant paths, or underutilized agents
+- A connection is counted when an agent starts another one, when two agents are neighboring stages of a pipeline, and when they exchange messages
+- Pairs with 5 or more interactions are marked as reinforced paths
+- The counts are kept in memory and start again at zero when the daemon restarts
 
 ---
 
@@ -150,42 +117,40 @@ The system automatically discovers which agent combinations work well together.
 
 ```mermaid
 graph TD
-    A[Intent arrives] --> B[StemMatcher<br/>keyword match]
-    B --> C[Reputation + Synergy<br/>re-rank skills]
-    C --> D[Spawn agent<br/>with selected skills]
-    D --> E[Unified Reasoning Loop<br/>tool_call / plan / specialize]
-    E --> F{Outcome}
-    F -->|Success| G[RecordResult<br/>reputation ↑]
-    F -->|Failure| H[Supervisor retry<br/>or migrate]
-    G --> I[RecordCombo<br/>synergy matrix update]
-    I --> J[DiffMemory<br/>record intent→skills]
-    J --> C
-    H --> K[Similarity Matrix<br/>find substitute]
+    A[Intent arrives] --> M{In DiffMemory?}
+    M -->|Yes| D[Run with the<br/>selected skills]
+    M -->|No| B[StemMatcher<br/>keyword match]
+    B --> C[Re-rank by the<br/>skills' success rate]
+    C --> R[DiffMemory<br/>record intent→skills]
+    R --> D
+    D --> E{Outcome}
+    E --> G[Record reputation<br/>and synergy matrix]
+    G --> C
+    E -->|Repeated failure<br/>under a supervisor| K[Similarity + reputation<br/>find a substitute]
     K --> D
-    
-    E --> L[Immune Daemon<br/>observe behavior]
-    L --> M[Build Normal Profile]
-    M --> N[Detect anomalies<br/>persist threats]
+    G --> K
 
-    E --> O[Topology<br/>record cooperation]
+    D --> L[Immune Daemon<br/>observe behavior]
+    L --> N[Build profile,<br/>report anomalies]
+
+    D --> O[Topology<br/>record cooperation]
+    O --> K
 ```
 
 ---
 
 ## Observability vs. Decision-Making
 
-An important design principle: **not everything that observes also decides**.
+**Not everything that observes also decides**:
 
 | Component | Observes | Decides |
 |-----------|----------|---------|
-| Lineage | Records differentiation path | No — pure telemetry |
-| Collaboration Topology | Records cooperation edges | No — observability tool |
-| DiffMemory | Records intent→skills | Yes — accelerates future matching |
-| Reputation | Records execution results | Yes — influences skill ranking |
-| Synergy Matrix | Records combination outcomes | Yes — boosts proven combinations |
-| Immune Daemon | Records behavior patterns | Depends on mode (warn-only vs enforce) |
-
-This separation keeps the system predictable: observability components can never cause unexpected behavior changes, while decision-making components have explicit, testable feedback paths.
+| Lineage | Which skills a process loaded | No |
+| Collaboration Topology | Cooperation between agents | Only in part — counts towards similarity when a substitute is sought |
+| DiffMemory | Intent → skills | Yes — skips matching for a known intent |
+| Reputation | Results per agent | Yes — choice of a substitute, and of an agent for Compose nodes |
+| Synergy Matrix | Results per skill and combination | Yes — the results of single skills influence their order; those of combinations are only shown |
+| Immune Daemon | Behavior patterns | Only in enforce mode |
 
 ---
 
@@ -194,5 +159,5 @@ This separation keeps the system predictable: observability components can never
 - [Configuration Guide](/guide/configuration#feature-profiles) — Feature profile configuration and preset matrix
 - [Autonomous Agents](/guide/autonomous-agents) — Stem cell differentiation and unified reasoning
 - [Token Economy & Reputation](/guide/token-economy) — Budget pools, reputation, and synergy
-- [Security & Self-Healing](/guide/security) — Immune system and neuroplasticity
+- [Security & Self-Healing](/guide/security) — Immune system and capability migration
 - [Monitoring & Supervisor](/guide/monitoring) — Process monitoring and restart strategies

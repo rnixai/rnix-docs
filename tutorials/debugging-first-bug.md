@@ -13,15 +13,15 @@ This tutorial walks you through the Rnix debugging workflow: intentionally intro
 
 ## What You Will Learn
 
-1. How to trace an agent's system calls in real time with `rnix strace`
-2. How to read error information from a SyscallEvent to pinpoint problems
+1. How to see an agent's syscalls with `rnix strace`
+2. How to compare what a process was allowed to do with what it did
 3. Common error codes and what they mean
 
 ---
 
 ## Step 1: Prepare a Buggy Skill
 
-We will reuse the `code-summarizer` Skill from Tutorial 1, but intentionally introduce a permission bug: the Skill needs to run Shell commands (e.g., `wc -l` to count lines, `md5sum` to compute a checksum), yet `/dev/shell` is not declared in `allowed-tools`.
+We create a new Skill with a permission bug: it needs to run shell commands (`wc -l` to count lines, `md5sum` to compute a checksum), but `allowed-tools` does not list the tool for that, `Bash`.
 
 ### Create the Buggy Skill
 
@@ -33,7 +33,7 @@ name: line-counter
 description: >
   Count the number of lines in a code file and compute its checksum.
   Requires filesystem and Shell access.
-allowed-tools: /dev/fs
+allowed-tools: Read
 metadata:
   author: my-team
   version: "1.0"
@@ -44,27 +44,27 @@ metadata:
 
 ## Important Constraints
 
-- You MUST use /dev/shell to execute commands for all counting and checksum work
+- You MUST use the Bash tool for all counting and checksum work
 - Do NOT count lines manually by reading file content
 - Do NOT compute checksums manually — all data must come from actual shell command output
 
 ## Workflow
 
-1. Read the user-specified file via /dev/fs to confirm it exists
-2. Run `wc -l` via /dev/shell to count the lines
-3. Run `md5sum` via /dev/shell to compute the file checksum
+1. Read the user-specified file with Read to confirm it exists
+2. Run `wc -l` with Bash to count the lines
+3. Run `md5sum` with Bash to compute the file checksum
 4. Output the filename, line count, and MD5 checksum
 
 ## Tool Usage Guide
 
-### /dev/fs — Filesystem Access
+### Read
 Used to verify that the target file exists.
 
-### /dev/shell — Shell Command Execution
+### Bash
 Used to run `wc -l` to count lines and `md5sum` to compute the checksum.
 ```
 
-Notice where the bug is: the Skill body mentions that it needs `/dev/shell`, but the frontmatter's `allowed-tools` lists **only** `/dev/fs` — `/dev/shell` is missing. The agent cannot bypass this bug because computing an MD5 checksum requires actually executing the `md5sum` command.
+Notice where the bug is: the Skill body asks for `Bash`, but `allowed-tools` lists **only** `Read`. The agent cannot work around this, because an MD5 checksum can only be obtained by running a command.
 
 ### Create an Agent That Uses This Skill
 
@@ -103,89 +103,69 @@ You are a file statistics expert. Your job is to count lines and compute checksu
 rnix -i "Count the lines in src/server.go" --agent=counter
 ```
 
-You will see the agent attempt to run but exit with an error:
+The agent finishes, but without the line count and the checksum. Its answer says, in its own words, that it cannot run commands. The last line may even report success:
 
 ```
-PID 2 | counter | running
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Error: [PERMISSION] PID 2 Open /dev/shell: permission denied (device not in allowed-tools)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID 2 | failed | 1 | 1.5s | 320 tokens
+[kernel] PID 2 exited(0) | deepseek/deepseek-flash | tokens: ... | elapsed: ...
 ```
 
-The agent failed due to insufficient permissions. But the error message may not be detailed enough — let's use `strace` to dig deeper.
+From the point of view of Rnix nothing went wrong: the agent did what it could with the tools it had. Let's use `strace` to find out why `Bash` was not among them.
 
 ---
 
 ## Step 2: Locate the Problem with rnix strace
 
-`rnix strace` traces every system call made by a process, just like Unix `strace` traces system calls.
+`rnix strace` shows every system call of a process, just like Unix `strace`. It works while the process is running and afterwards, so there is no need to run the agent again.
 
-### Start strace
+### Trace the Process
 
-In one terminal, launch the agent:
-
-```bash
-rnix -i "Count the lines in src/server.go" --agent=counter
-```
-
-In another terminal, trace the process (assuming PID 3):
+Use the PID from the last line of the output (here 2):
 
 ```bash
-rnix strace 3
+rnix strace 2
 ```
 
 ### Analyze the strace Output
 
+The interesting lines, shortened (your PIDs, times, and sizes will differ):
+
 ```
-[  0.001s] Spawn(agent="counter", intent="Count the lines in src/server.go") → 3    1ms
-[  0.002s] CtxAlloc() → 2    0µs
-[  0.003s] Open(flags=1, path="/lib/skills/line-counter/SKILL.md") → 3    0µs
-[  0.003s] Read(fd=3, length=1048576) → 645    0µs
-[  0.004s] Close(fd=3) → <nil>    0µs
-[  0.005s] Open(flags=2, path="/dev/llm/deepseek") → 4    0µs  ← LLM call
-[  0.005s] Write(fd=4, size=890) → <nil>    1.20s  ← slow operation
-[  0.006s] Read(fd=4, length=1048576) → 512    2ms
-[  0.006s] Close(fd=4) → <nil>    0µs
-[  0.007s] Open(flags=1, path="/dev/fs") → 5    0µs
-[  0.007s] Read(fd=5, length=1048576) → 2048    1ms
-[  0.008s] Close(fd=5) → <nil>    0µs
-[ERR] [  0.009s] Open(flags=2, path="/dev/shell") → err([PERMISSION] PID 3 Open /dev/shell: permission denied)    0µs
+[strace] attached to PID 2
+[  0.001s] Spawn(agent="counter", allowed_devices=[/dev/fs], intent="Count the lines in src/server.go", skills=[line-counter]) → 2    ...
+...
+[  2.310s] Open(flags=0, path="/dev/fs/src/server.go") → 4    ...
+[  2.311s] Read(...) → ...
+[  2.311s] Close(fd=4) → <nil>    ...
+...
+[strace] detached from PID 2 (process exited)
 ```
 
 ### Interpreting the Key Information
 
-The last line is the critical one — the red error line prefixed with `[ERR]`:
+Two things stand out:
+
+| Observation | Meaning |
+|-------------|---------|
+| `allowed_devices=[/dev/fs]` in the `Spawn` line | The process may only use the file system. `/dev/shell`, the device behind the `Bash` tool, is missing |
+| No `Open` of `/dev/shell` anywhere | The agent never ran a command |
+
+The diagnosis is clear: **`Bash` is not in the Skill's `allowed-tools`, so Rnix did not offer it to the agent.**
+
+Sometimes a model calls a tool that it was not offered. Rnix rejects the call and the trace shows it as an error, in red or, without color, marked with `[ERR]`:
 
 ```
-[ERR] [  0.009s] Open(flags=2, path="/dev/shell") → err([PERMISSION] PID 3 Open /dev/shell: permission denied)    0µs
+[ERR] [  4.120s] ReasonStep(action="permission_denied", step=2, tool="Bash") → err(error: unknown tool Bash)    ...
 ```
 
-Here is what you can extract from this line:
+### Reading a Trace Line
 
-| Field | Value | Meaning |
-|-------|-------|---------|
-| Syscall | `Open` | Attempted to open a device |
-| path | `/dev/shell` | Target VFS device path |
-| PID | `3` | The process that encountered the error |
-| Error code | `PERMISSION` | Insufficient permissions |
-| Error description | `permission denied` | The device is not declared in allowed-tools |
+Each line shows:
 
-The diagnosis is now clear: **the agent tried to open the `/dev/shell` device, but the Skill's `allowed-tools` does not include that path, so the kernel denied access.**
-
-### SyscallEvent Structure
-
-Each line of strace output corresponds to a `SyscallEvent` containing:
-
-- **Timestamp** — time elapsed since process start
-- **Syscall** — system call name (Open/Read/Write/Close/Spawn, etc.)
-- **PID** — process ID
-- **Args** — call arguments (path, fd, flags, etc.)
-- **Result** — return value
-- **Err** — error information (nil means success)
+- **Timestamp** — time since the process started
+- **Syscall** — its name, such as Spawn, Open, Read, Write, or Close
+- **Arguments** — such as path, fd, and flags
+- **Result** — the return value after `→`, or `err(...)` for a failure
 - **Duration** — how long the call took
-
-Error lines are additionally marked with an `[ERR]` prefix (displayed in red in the terminal) so you can spot problems at a glance.
 
 ---
 
@@ -193,16 +173,16 @@ Error lines are additionally marked with an `[ERR]` prefix (displayed in red in 
 
 ### The Fix
 
-The problem is clear: the `SKILL.md` frontmatter is missing `/dev/shell` in `allowed-tools`. Edit `.rnix/skills/line-counter/SKILL.md`:
+Add `Bash` to `allowed-tools` in `.rnix/skills/line-counter/SKILL.md`.
 
 Before:
 ```yaml
-allowed-tools: /dev/fs
+allowed-tools: Read
 ```
 
 After:
 ```yaml
-allowed-tools: /dev/fs /dev/shell
+allowed-tools: Read Bash
 ```
 
 ### Run Again
@@ -211,49 +191,25 @@ allowed-tools: /dev/fs /dev/shell
 rnix -i "Count the lines in src/server.go" --agent=counter
 ```
 
-This time it should complete successfully:
-
-```
-PID 4 | counter | running
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-src/server.go: 23 lines
-MD5: d41d8cd98f00b204e9800998ecf8427e
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PID 4 | completed | 0 | 2.5s | 520 tokens
-```
+This time the answer contains the line count (24) and the MD5 checksum.
 
 ### Confirm the Fix with strace
 
-Run strace again to verify that all syscalls succeed:
-
 ```bash
-rnix strace 4
+rnix strace 3
 ```
 
 ```
-[  0.001s] Spawn(agent="counter", intent="Count the lines in src/server.go") → 4    1ms
-[  0.002s] CtxAlloc() → 3    0µs
-[  0.003s] Open(flags=1, path="/lib/skills/line-counter/SKILL.md") → 3    0µs
-[  0.003s] Read(fd=3, length=1048576) → 820    0µs
-[  0.004s] Close(fd=3) → <nil>    0µs
-[  0.005s] Open(flags=2, path="/dev/llm/deepseek") → 4    0µs  ← LLM call
-[  0.005s] Write(fd=4, size=980) → <nil>    1.80s  ← slow operation
-[  0.006s] Read(fd=4, length=1048576) → 480    2ms
-[  0.006s] Close(fd=4) → <nil>    0µs
-[  0.007s] Open(flags=1, path="/dev/fs") → 5    0µs
-[  0.007s] Read(fd=5, length=1048576) → 2048    1ms
-[  0.008s] Close(fd=5) → <nil>    0µs
-[  0.009s] Open(flags=2, path="/dev/shell") → 6    0µs      ← wc -l
-[  0.009s] Write(fd=6, size=56) → <nil>    50ms
-[  0.010s] Read(fd=6, length=1048576) → 24    0µs
-[  0.010s] Close(fd=6) → <nil>    0µs
-[  0.011s] Open(flags=2, path="/dev/shell") → 7    0µs      ← md5sum
-[  0.011s] Write(fd=7, size=64) → <nil>    30ms
-[  0.012s] Read(fd=7, length=1048576) → 48    0µs
-[  0.012s] Close(fd=7) → <nil>    0µs
+[  0.001s] Spawn(agent="counter", allowed_devices=[/dev/fs /dev/shell], intent="Count the lines in src/server.go", skills=[line-counter]) → 3    ...
+...
+[  4.205s] Open(flags=2, path="/dev/shell") → 4    ...
+[  4.212s] Write(fd=4, size=...) → <nil>    ...
+[  4.212s] Read(...) → ...
+[  4.212s] Close(fd=4) → <nil>    ...
+...
 ```
 
-This time there are no `[ERR]` lines — all syscalls executed successfully, including two Open/Write/Read/Close sequences for `/dev/shell` (one for `wc -l`, one for `md5sum`).
+`/dev/shell` is now allowed, and the agent uses it to run the commands.
 
 ---
 
@@ -262,18 +218,19 @@ This time there are no `[ERR]` lines — all syscalls executed successfully, inc
 ### rnix ps — View Process Status
 
 ```bash
-rnix ps
+rnix ps       # active processes
+rnix ps -a    # including finished ones
 ```
 
-Quickly check the current state (running/zombie/dead) and basic information for all processes. Use this to confirm whether a process is still running or has already exited.
+Shows PID, state, skills, tokens, and time of each process.
 
 ### rnix log — View Categorized Logs
 
 ```bash
-rnix log
+rnix log <pid>
 ```
 
-View the agent's reasoning logs, grouped by category. This is higher-level than strace — strace traces operations at the syscall level, while log shows logical records of the reasoning process.
+Follows the reasoning of a running agent, divided into thinking, tools, and output. While `strace` shows single operations, `log` shows what the agent is thinking.
 
 ### rnix top — Real-Time Monitoring
 
@@ -281,17 +238,17 @@ View the agent's reasoning logs, grouped by category. This is higher-level than 
 rnix top
 ```
 
-A TUI interface for real-time monitoring of all processes' status, token consumption, and resource usage. See [Tutorial 3](/tutorials/composing-multi-agent-workflow) for details.
+Live overview of all processes with their state and token usage. Press `Enter` to open the [dashboard](/guide/dashboard) for the selected process.
 
 ### Common Error Codes
 
 | Error Code | Meaning | Common Causes |
 |------------|---------|---------------|
-| `PERMISSION` | Insufficient permissions | The Skill's allowed-tools does not include the target device |
-| `NOT_FOUND` | Resource not found | Incorrect file path, process already exited, device not registered |
-| `TIMEOUT` | Operation timed out | LLM response timeout, external command execution timeout |
-| `DRIVER` | Driver error | LLM CLI returned an error, Shell command execution failed |
-| `INTERNAL` | Internal error | Kernel bug, illegal state transition |
+| `PERMISSION` | Not permitted | The Skill's `allowed-tools` does not cover the device, or the path is outside the project |
+| `NOT_FOUND` | Not found | Wrong file path, process no longer exists |
+| `TIMEOUT` | Took too long | Slow LLM response or external command |
+| `DRIVER` | Driver error | The LLM provider or a tool returned an error |
+| `INTERNAL` | Internal error | Unexpected failure inside Rnix |
 
 ---
 
@@ -302,6 +259,6 @@ A TUI interface for real-time monitoring of all processes' status, token consump
 
 ## Related Documentation
 
-- [Core Concepts: System Calls](/guide/concepts) — Conceptual model for Syscalls and SyscallEvents
-- [Reference: rnix strace](/reference/) — Complete parameters and output format for the strace command
-- [Reference: SyscallError](/reference/) — Error code enumeration and SyscallError structure
+- [Core Concepts: System Calls](/guide/concepts) — Processes, devices, and syscalls
+- [Reference: rnix strace](/reference/cli) — All options of the command
+- [Reference: Error Handling](/reference/errors) — All error codes

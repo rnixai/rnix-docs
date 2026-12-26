@@ -15,7 +15,20 @@
 
 **输出模式优先级：** `--json` > `--quiet` > `--verbose` > 默认
 
-这些 flag 通过 `PersistentFlags` 注册，对所有子命令生效。
+所有子命令都接受这些 flag。`rnix daemon`、`rnix config show` 和 `rnix heartbeat status` 始终输出文本，加了 `--json` 也一样。加 `--quiet` 时 `rnix -i` 不输出任何内容，请看它的退出码。
+
+`rnix --version` 打印版本号，`rnix completion <bash|zsh|fish|powershell>` 打印 shell 补全脚本。
+
+**`rnix` 命令的退出码：**
+
+| 退出码 | 含义 |
+|------|------|
+| `0` | 成功 |
+| `1` | 命令失败。进程被挂起时，`rnix -i` 也返回 `1` |
+| `2` | 参数错误、未知的 flag 或命令，或在正式开始前就出错 |
+| `130` | 第二次按 `Ctrl+C` 结束了命令，或脚本被中断 |
+
+[`wait`](#rnix-wait)、`compose` 和 [`doctor`](#rnix-doctor) 另有退出码，见各自章节。
 
 ### 4.2 rnix -i \<intent\> — 根命令
 
@@ -23,33 +36,38 @@
 用法: rnix -i <intent> [flags]
 ```
 
-意图通过 `-i`/`--intent` flag 传入，**而非**位置参数——根命令拒绝位置参数。不带 `-i` 时，`rnix` 打印帮助。
+daemon 未运行时会自动启动。意图通过 `-i`/`--intent` flag 传入，**而非**位置参数——根命令拒绝位置参数。不带 `-i` 时，`rnix` 打印帮助。
 
 **私有 Flags：**
 
 | Flag | 短选项 | 类型 | 默认值 | 说明 |
 |------|--------|------|--------|------|
 | `--intent` | `-i` | `string` | `""` | 用于 spawn 智能体的意图字符串 |
-| `--max-steps` | — | `int` | `0` | 最大推理步数（`0` = 默认 10） |
+| `--max-steps` | — | `int` | `0` | 最大推理步数（`0` = 不限制） |
 | `--agent` | — | `string` | `""` | Agent 定义名称 |
+| `--tools` | — | `string` | — | 智能体只能使用的工具名，用逗号分隔，如 `Read,Grep`。CLI 类提供商会忽略它 |
 | `--dashboard` | — | `bool` | `false` | spawn 智能体后打开 dashboard |
-| `--parent` | — | `uint` | `0` | 将 spawn 出的进程挂到该父 PID 之下（未指定时回退到 `$RNIX_PARENT_PID`）。_0.11.0 新增。_ |
+| `--parent` | — | `uint` | `0` | 将 spawn 出的进程挂到该父 PID 之下（未指定时回退到 `$RNIX_PARENT_PID`）。 |
 
-全局 `--model`/`--provider`/`--reasoning-effort` flag（见 §4.1）同样适用于根命令。
+全局 `--model`/`--provider`/`--reasoning-effort` flag（见 4.1 节）同样适用于根命令。
 
 **`--parent` / `RNIX_PARENT_PID`——把外部 spawn 的进程挂到进程树上。** 默认情况下，从运行中的 Rnix 进程之外 spawn 的进程会成为进程树的一个根节点。传入 `--parent <pid>`（或为会 shell 调用 `rnix` 的工具导出 `RNIX_PARENT_PID=<pid>`）可将其改挂到指定父 PID 之下，从而让 Dashboard 展示正确的父子血缘，spawn 深度限制也照常生效。该 flag 的优先级高于环境变量。
 
 **默认输出示例：**
 
 ```
-[kernel] spawning PID 1 (claude/sonnet)...
-[agent/1] reasoning step 1...
-[agent/1] reasoning step 2...
+[kernel] spawning PID 1 (uuid: …0a1b2c, deepseek/deepseek-flash)...
+[agent/1] step 1: /dev/fs → # Rnix  An operating system for AI agents...
+[agent/1] step 2: 分析结果内容...
 ══ Result ══════════════════════════════════════════════════════════════════════
   分析结果内容...
 ════════════════════════════════════════════════════════════════════════════════
-[kernel] PID 1 exited(0) | claude/sonnet | tokens: 1234 | elapsed: 6.2s
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 1234 | elapsed: 6.2s
 ```
+
+每完成一步打印一行。`--verbose` 还会在每步开始时提示（`reasoning step 1...`）。超过 20 行的结果在屏幕上会被截短，要看全文请用 `--json`。
+
+`Ctrl+C` 向进程发送 SIGTERM 并等它结束；再按一次立即离开，退出码为 `130`。
 
 **示例：**
 
@@ -57,6 +75,7 @@
 rnix -i "analyze ./README.md"
 rnix -i "refactor error handling in main.go"
 rnix -i "analyze project structure" --json
+rnix -i "review the README" --tools Read,Grep
 ```
 
 **JSON 成功响应：**
@@ -68,16 +87,24 @@ rnix -i "analyze project structure" --json
 **JSON 错误响应：**
 
 ```json
-{"ok": false, "error": {"code": "TIMEOUT", "message": "...", "syscall": "Write", "device": "/dev/llm"}}
+{"ok": false, "error": {"code": "ERROR", "message": "...", "device": "/dev/llm"}}
 ```
 
-### 4.3 rnix daemon — Daemon 管理
+进程被挂起时，code 为 `SUSPENDED`，并带上 `pid` 和 `uuid`，可用 `rnix resume <uuid>` 继续：
+
+```json
+{"ok": false, "error": {"code": "SUSPENDED", "message": "...", "device": "/dev/llm", "pid": 1, "uuid": "..."}}
+```
+
+使用 `--json` 时，每完成一步会先输出一行 JSON 对象，上面的响应始终是最后一行。
+
+### rnix daemon — Daemon 管理 {#rnix-daemon}
 
 ```
 用法: rnix daemon [command]
 子命令:
   start     若 daemon 未运行则启动它
-  status    显示 daemon 状态（运行状态、版本、socket 路径、进程数）
+  status    显示 daemon 状态（运行状态、版本、socket 路径、进程数、提供商）
   stop      停止运行中的 daemon
 ```
 
@@ -85,39 +112,26 @@ rnix -i "analyze project structure" --json
 
 ```
 status:  running
-version: 0.1.0
+version: 0.20.0
+commit:  cd9c568
+built:   2026-12-26T07:23:57Z
 socket:  /run/user/1000/rnix/rnix.sock
 procs:   1 active / 3 total
 ```
 
-**`rnix daemon start` 输出示例：**
+后面的 `providers:` 列表显示每个 LLM 提供商的健康状态和驱动。daemon 未运行时只输出 `status: stopped` 和 socket 路径。
 
-```
-daemon started
-status:  running
-...
-```
+**`rnix daemon start`** 输出 `daemon started` 或 `daemon is already running`，随后显示状态。
 
-daemon 已在运行时，`start` 打印 `daemon is already running` 并报告当前状态。
+**`rnix daemon stop`** 输出 `daemon stopped` 或 `daemon is not running`。停止前会先挂起并保存运行中的进程，最多需要一分钟；daemon 再次启动后它们会继续执行。
 
-**`rnix daemon stop` 输出示例：**
-
-```
-daemon stopped
-```
-
-daemon 未运行时：
-
-```
-daemon is not running
-```
-```
+没有连接、没有未结束的进程（运行中或已挂起）、也没有定时任务时，daemon 会在 60 秒后自行退出。
 
 ### 4.3 rnix ps — 进程列表
 
 ```
 用法: rnix ps [flags]
-参数: 无 (cobra.NoArgs)
+参数: 无
 ```
 
 **可用标志：**
@@ -125,39 +139,40 @@ daemon is not running
 | 标志 | 说明 |
 |------|------|
 | `-a`, `--all` | 显示所有进程，包括已完成/已终止的进程（活跃 + 历史） |
-| `-v`, `--verbose` | 显示额外列（PPID、Intent） |
+| `-v`, `--verbose` | 显示额外列（PPID、退出原因、意图） |
 | `-q`, `--quiet` | 每行输出一个 PID |
-| `-j`, `--json` | 输出结构化 JSON |
+| `--json` | 输出结构化 JSON |
 | `--uuid` | 显示 UUID 列（使用 `-a` 时自动启用） |
 
 **默认模式 — 表格格式：**
 
 ```
-  PID   STATE     SKILL              TOKENS   ELAPSED
-─────   ─────────   ───────────────   ────────   ────────
-    1   running   code-analysis        456      3.2s
-    2   zombie    —                    123      1.1s
+  PID   STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   running     code-analysis              1,456   1s/4                3.2s
 
-1 active, 1 zombie, 2 total
+1 active, 1 total
 ```
+
+- 进程设有 token 预算时，**TOKENS** 显示为 `已用/上限`。有进程设了费用上限时，会多出 **COST** 列。
+- **ACTIVE** 显示距上次活动的时间和累计工具调用次数（`1s/4`）。已挂起的进程显示 `— (susp)`。
+- 终端较窄（不足 80 列）时会隐藏部分列；较宽（120 列以上）时还会显示意图。
 
 **--all — 包含历史进程：**
 
-```bash
+```
 $ rnix ps -a
-  PID   UUID                                  STATE      SKILL              TOKENS   ELAPSED
-─────   ────────────────────────────────────   ────────   ───────────────   ────────   ────────
-    1   019746a0-1234-7000-8000-000000000001   running    code-analysis        456      3.2s
-    2   019746a0-1234-7000-8000-000000000002   dead       security-scan       1200      8.5s
+  PID   UUID      STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ───────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   …0a1b2c   running     code-analysis              1,456   1s/4                3.2s
+    2   …0d3e4f   dead        —                        12,300   —                   8.5s
 
 1 active, 1 dead, 2 total
 ```
 
-使用 `-a` 时 UUID 列会自动显示，因为 UUID 是识别历史进程的关键标识（例如用于 `rnix resume`）。
+UUID 列只显示末 6 位。需要完整 UUID 时（例如用于 `rnix resume`）请用 `--json`。`rnix ps` 不会启动 daemon；daemon 停止时，`-a` 从磁盘读取历史。
 
-**--verbose — 含额外字段：**
-
-含 PPID、Intent 列。
+**--verbose — 含额外字段：** 增加 PPID、EXIT（退出原因）和 INTENT 列。
 
 **--quiet — 逐行 PID：**
 
@@ -175,6 +190,7 @@ $ rnix ps -a
     "processes": [
       {
         "pid": 1,
+        "uuid": "019746a0-1234-7000-8000-0000000a1b2c",
         "ppid": 0,
         "state": "running",
         "intent": "分析代码",
@@ -201,6 +217,8 @@ $ rnix ps -a
 信号: 固定发送 SIGTERM(1)
 ```
 
+子进程会一起停止。已挂起的进程同样可以终止。
+
 **成功输出：**
 
 ```
@@ -208,8 +226,6 @@ $ rnix ps -a
 ```
 
 ### rnix wait \<pid\> — 阻塞至进程退出 {#rnix-wait}
-
-_0.11.0 新增。_
 
 阻塞直到目标进程进入终态（`Zombie` / `Dead`），然后把它的退出码作为本命令自身的退出码传出。这让"先 spawn 再轮询"式的编排可以直接走 shell 通道，而无需解析 `rnix ps` 输出。已结束的进程（含从历史中找到的、已被 reap 的进程）会立即返回。
 
@@ -225,7 +241,7 @@ _0.11.0 新增。_
 
 **退出码：** 目标进程的退出码（终态）／ `124`（超时）／ `1`（参数错误、NOT_FOUND 或 daemon 未运行）。
 
-与多数命令不同，`wait` **不会**自动启动 daemon：新启动的 daemon 里没有可等待的进程，因此 daemon 未运行时直接判为硬失败。被挂起（Suspended）的进程不会让 wait 完成（遵循 Unix `wait(2)` 语义：wait 会跨 suspend/resume 持续阻塞）；这种情况用 `--timeout` 来兜底。
+`wait` **不会**自动启动 daemon：新启动的 daemon 里没有可等待的进程，因此 daemon 未运行时直接判为硬失败。被挂起（Suspended）的进程不会让 wait 完成（遵循 Unix `wait(2)` 语义：wait 会跨 suspend/resume 持续阻塞）；这种情况用 `--timeout` 来兜底。
 
 **成功输出：**
 
@@ -254,33 +270,34 @@ rnix wait 1 --json           # 机器可读结果
 参数: <pid> — 进程 ID（恰好 1 个参数）
 ```
 
+对已结束的进程，输出的是已记录的事件。
+
 **三种输出模式：**
 
 **默认模式 — 格式化追踪行：**
 
 ```
-[strace] attached to PID 1 (state: running)
-[  0.013s] Open(flags=2, path="/dev/llm/claude") → 3    1ms
-[  0.014s] Write(fd=3, size=1234) → <nil>    5.20s  ← LLM 调用
-[  5.214s] Read(fd=3, length=65536) → 892B      2ms
-[  5.216s] Open(flags=2, path="/dev/fs/./src/main.go") → 4    1ms
-[  5.217s] Write(fd=4, size=56) → <nil>    0µs
-[  5.217s] Read(fd=4, length=1048576) → 2048    1ms
+[strace] attached to PID 1
+[  0.013s] Open(flags=2, path="/dev/llm/deepseek") → 3    1ms  ← LLM call
+[  5.214s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=1234) → <nil>    5.20s  ← slow op
+[  5.216s] Read(fd=3, length=1048576) → 892    2ms
+[  5.217s] Open(flags=0, path="/dev/fs/README.md") → 4    0µs
+[  5.218s] Read(fd=4, length=1048576) → 2048    1ms
 [  5.218s] Close(fd=4) → <nil>    0µs
 [strace] detached from PID 1 (process exited)
 ```
 
 **注解标记：**
 
-- `← LLM 调用` — 涉及 `/dev/llm/` 设备的操作
-- `← 慢操作` — 耗时超过 1 秒的操作
+- `← LLM call` — 参数中带有 `/dev/llm/` 设备的操作
+- `← slow op` — 耗时超过 1 秒的操作
 
 **--verbose — 完整参数和结果**
 
 **--json — 逐行 JSON（SyscallEventWire 结构）：**
 
 ```json
-{"timestamp_ms": 13, "pid": 1, "syscall": "Open", "args": {"flags": 2, "path": "/dev/llm/claude"}, "result": 3, "duration_ms": 1.0}
+{"timestamp_ms": 13, "pid": 1, "syscall": "Open", "args": {"flags": 2, "path": "/dev/llm/deepseek"}, "result": 3, "duration_ms": 1.0}
 ```
 
 **--raw — 原始 LLM 请求/响应捕获：**
@@ -308,26 +325,22 @@ rnix strace <pid> --raw --uuid <uuid>    # 定位已被 reap 的进程
 **默认输出：**
 
 ```
-rnix v0.15.0
+rnix v0.20.0
 commit:  cd9c568
-built:   2026-03-15T07:23:57Z
+built:   2026-12-26T07:23:57Z
 ```
 
-**开发构建（无 ldflags）：**
-
-```
-rnix v0.15.0-dev
-```
+用改动过的源码构建时，`dirty` 为 true，commit 以 `+dirty` 结尾。没有版本信息的构建显示 `v0.0.0`。
 
 **JSON 输出：**
 
 ```json
-{"ok": true, "data": {"version": "0.15.0", "git_commit": "cd9c568", "build_date": "2026-03-15T07:23:57Z"}}
+{"ok": true, "data": {"version": "0.20.0", "git_commit": "cd9c568", "build_date": "2026-12-26T07:23:57Z", "dirty": false}}
 ```
 
 ### 4.7 JSON 响应格式
 
-所有支持 `--json` 的命令使用统一的 `JSONResponse` 包装：
+`--json` 输出使用下面的 `JSONResponse` 包装。例外：`doctor`、`intent status`、`intent list` 和 `apply --update` 直接输出数据，不加包装；`strace`、`log` 等流式命令每行输出一个 JSON 对象。
 
 ```go
 type JSONResponse struct {
@@ -339,7 +352,7 @@ type JSONResponse struct {
 
 **成功时：** `ok=true`，`data` 包含命令特定数据
 
-**失败时：** `ok=false`，`error` 包含结构化错误信息：
+**失败时：** `ok=false`，`error` 包含 `message`，并视命令带有以下部分字段：
 
 ```go
 type jsonErrorData struct {
@@ -347,6 +360,8 @@ type jsonErrorData struct {
     Message string `json:"message"`
     Syscall string `json:"syscall,omitempty"`
     Device  string `json:"device,omitempty"`
+    PID     uint64 `json:"pid,omitempty"`  // 被挂起的进程
+    UUID    string `json:"uuid,omitempty"` // 被挂起的进程
 }
 ```
 
@@ -361,12 +376,12 @@ type jsonErrorData struct {
 
 | Flag | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--with-mcp-examples` | `bool` | `false` | 生成包含 Playwright MCP 示例服务器的 `mcp.yaml` |
+| `--with-mcp-examples` | `bool` | `false` | 在 `~/.config/rnix/` 中生成包含 Playwright MCP 示例服务器的 `mcp.yaml` |
 
 **行为：**
 
-1. **全局初始化** — 创建 `~/.config/rnix/` 及子目录 `agents/`、`skills/`，解压内嵌的智能体和技能，生成默认 `providers.yaml` 和 `config.yaml`
-2. **项目初始化** — 在当前工作目录创建 `.rnix/` 及子目录 `agents/`、`skills/`、`data/`，以及初始 `config.yaml`
+1. **全局初始化** — 创建 `~/.config/rnix/` 及子目录 `agents/`、`skills/`，解压内嵌的智能体和技能，生成默认 `providers.yaml`、`config.yaml` 和 `init.yaml`
+2. **项目初始化** — 在当前工作目录创建 `.rnix/` 及子目录 `agents/`、`skills/`、`data/`、`state/`，以及初始 `config.yaml`
 
 如果目录已存在，则跳过对应步骤并输出提示信息。
 
@@ -384,7 +399,7 @@ initialized project config: /path/to/project/.rnix
 
 ```
 用法: rnix top
-参数: 无 (cobra.NoArgs)
+参数: 无
 ```
 
 **显示内容：** 全屏交替屏 TUI，包含摘要栏（活跃数量、总 token、运行时间）和进程表，显示 PID、PPID、STATE、AGENT、TOKENS、ELAPSED 列。进程根据父子关系以树形层级展示。
@@ -396,11 +411,10 @@ initialized project config: /path/to/project/.rnix
 | `q` / `Ctrl+C` | 退出 |
 | `j` / `Down` | 光标下移 |
 | `k` / `Up` | 光标上移 |
-| `Enter` | 显示进程详情面板 |
+| `Enter` | 在 dashboard 中打开选中进程 |
 | `K` | 终止选中进程 (SIGTERM) |
-| `Esc` | 返回列表视图（从详情视图） |
 
-**刷新频率：** 500ms 轮询间隔。
+**刷新频率：** 500ms 轮询间隔。需要 daemon 正在运行。
 
 ### 4.10 rnix log \<pid\> — 推理日志查看器
 
@@ -424,7 +438,7 @@ $ rnix log 5
 [rnix log] attached to PID 5
 
 [  0.123] [think]  Analyzing the project structure...
-[  1.456] [tool]   /dev/fs/./src/main.go → reading file
+[  1.456] [tool]   /dev/fs → # Rnix
 [  3.789] [output] The project has 3 modules...
 ```
 
@@ -445,56 +459,77 @@ $ rnix log 5
 |------|------|
 | `break syscall <name>` | 在特定系统调用处设置断点 |
 | `break reasoning` | 在每次推理步骤前中断 |
-| `break quality --pattern <pat>` | 当 LLM 输出匹配模式时中断 |
+| `break quality --pattern <pat>` | 当 LLM 输出匹配正则表达式时中断 |
+| `break quality --eval <text>` | 当 LLM 输出不包含该文本时中断 |
 | `break budget <tokens>` | 当 token 用量达到阈值时中断 |
 | `delete <bp_id>` | 按 ID 删除断点 |
-| `info breakpoints` | 列出所有断点 |
+| `info breakpoints` | 列出所有断点（单独的 `info` 显示进程信息） |
 | `continue` / `c` | 断点后继续执行 |
-| `step [syscall\|reasoning]` | 执行下一步 |
+| `step [syscall\|reasoning]` | 运行到下一个系统调用（默认）或推理步骤 |
 | `inspect context` | 显示上下文信息及 token 估计 |
 | `set model <name>` | 覆盖 LLM 模型 |
 | `set context append <text>` | 向上下文追加文本 |
 | `set skills add <name>` | 为智能体添加技能 |
+| `set env KEY=VALUE` | 为进程设置环境变量 |
 | `record start` / `record stop` | 在会话中开始/停止录制 |
 | `detach` / `quit` / `q` | 断开调试会话 |
+| `help` / `h` | 显示命令列表 |
 
 **示例：**
 
 ```
 $ rnix gdb 1
+[gdb] attaching to PID 1...
 [gdb] attached to PID 1 (state=running, intent="Analyze code")
+[gdb] tokens used: 456
+[gdb] type 'help' for commands, 'detach' to disconnect
+
 gdb> break syscall Write
-[gdb] breakpoint 1 set: syscall Write
+[gdb] breakpoint 1 set
+gdb>
+[gdb] breakpoint hit: syscall breakpoint hit: Write
+[gdb] breakpoint ID: 1
 gdb> continue
+[gdb] resumed
+gdb> detach
+
+[gdb] detached from PID 1
 ```
 
 ### 4.12 rnix dashboard — 可视化调试仪表盘
 
-交互式 TUI 仪表盘，在多窗格布局中显示智能体树、时间线和热力图。
+交互式 TUI 仪表盘，在多窗格布局中显示智能体树、时间线等信息。
 
 ```
-用法: rnix dashboard
-参数: 无 (cobra.NoArgs)
+用法: rnix dashboard [flags]
+参数: 无
 ```
 
-**窗格：**
+| 标志 | 类型 | 说明 |
+|------|------|------|
+| `--pid <pid>` | `uint` | 启动时选中该进程 |
+| `--load <path\|record-id>` | `string` | 打开一份录制，离线回放 |
+| `--follow` | `bool` | 始终选中最活跃的进程（按 `A` 切换）；不能与 `--load` 或 `--pid` 同时使用 |
 
-- **树形窗格** — 带有状态和 token 用量的进程树
-- **时间线窗格** — 可滚动的事件时间线，按系统调用事件分类（LLM、Tool、IPC、VFS、Error）
-- **热力图窗格** — 上下文预算可视化，含段分类（system、skill、tool、user、assistant、leaked）
+**窗格**（用数字键切换）：
 
-**导航：** 使用 Tab 切换窗格，方向键在窗格内滚动，`p` 暂停/恢复选中的进程树，`q` 退出。
+- `1` **树形** — 带有状态和 token 用量的进程树
+- `2` **时间线** — 选中进程的事件和推理步骤
+- `3` **热力图** — 上下文预算的使用情况
+- `4` **详情** · `5` **意图** · `6` **安全** · `7` **追踪** · `8` **评估**
+
+**主要按键：** `Tab` 切换窗格焦点，`z` 展开当前窗格，`p` 暂停选中的进程树，`r` 恢复进程，`f` 分叉已结束的进程（树形窗格），`L` 打开步骤检视器，`?` 列出全部按键，`q` 退出。详见 [Dashboard](/zh/guide/dashboard)。
 
 ### 4.13 rnix record — 执行录制
 
-录制执行事件（系统调用、LLM 响应、上下文变更、状态转换），用于离线分析和时间旅行调试。
+录制执行事件（系统调用、LLM 响应、上下文变更、状态转换），用于离线分析和时间旅行调试。`start` 和 `stop` 需要 daemon 正在运行，`list` 不需要。
 
 ```
 用法: rnix record <start|stop|list> [pid]
 子命令:
   start <pid>   开始录制指定进程的事件
   stop <pid>    停止录制并持久化到磁盘
-  list          列出所有录制会话
+  list          列出所有录制会话，以及有步骤记录的进程
 ```
 
 **示例：**
@@ -511,13 +546,13 @@ RECORD-ID            PID    STATUS       EVENTS   START                INTENT
 1-1709856000         1      completed    42       2026-03-15 10:00:00  Analyze code
 ```
 
-### 4.14 rnix replay \<record-id\> — 录制回放
+### 4.14 rnix replay \<record-id|uuid\> — 录制回放
 
-加载已录制的执行轨迹并进入交互式回放会话。读取本地录制文件，无需运行中的 daemon。
+加载已录制的执行轨迹并进入交互式回放会话。只读取本地文件，无需运行中的 daemon。除录制 ID 外，也可以传入进程 UUID 或其唯一前缀，逐步查看 Rnix 为每个进程记录的推理步骤。
 
 ```
-用法: rnix replay <record-id>
-参数: <record-id> — 录制标识符（恰好 1 个参数）
+用法: rnix replay <record-id|uuid>
+参数: <record-id|uuid> — 录制标识符或进程 UUID（恰好 1 个参数）
 ```
 
 **交互命令：**
@@ -528,8 +563,8 @@ RECORD-ID            PID    STATUS       EVENTS   START                INTENT
 | `prev` / `p` | 后退一个事件 |
 | `goto <seq_num>` | 按序列号跳转到事件 |
 | `list` / `l` | 显示当前位置附近的事件 |
-| `diff <seq1> <seq2>` | 比较两个时间点的上下文 |
-| `fork` | 从当前位置分叉以重新执行 |
+| `diff <seq1> <seq2>` | 比较两个时间点的上下文（仅限录制） |
+| `fork` | 从当前位置分叉：`append`、`show`、`continue`、`cancel`。`continue` 需要 daemon 正在运行 |
 | `info` / `i` | 显示录制摘要 |
 | `quit` / `q` | 退出回放 |
 
@@ -539,12 +574,15 @@ RECORD-ID            PID    STATUS       EVENTS   START                INTENT
 $ rnix replay 42-1709856000
 [replay] Loading record 42-1709856000...
 [replay] PID: 42 | Intent: "Analyze code" | Events: 15 | Status: completed
+[replay] Duration: 12s
+[replay] Type 'help' for commands, 'quit' to exit
+
 replay> next
 ```
 
 ### 4.15 rnix trace — 分布式追踪查看器
 
-查看已完成 Compose 编排的分布式追踪数据。追踪数据从本地 `.rnix/traces/` 目录读取（无需 daemon）。
+查看分布式追踪数据。每个顶层进程会生成一条追踪，子进程共用它；一次 compose 运行共用一条。数据从数据目录读取（默认 `~/.local/share/rnix/traces/`），无需 daemon。
 
 ```
 用法: rnix trace [trace-id]
@@ -566,11 +604,17 @@ replay> next
 
 ```
 $ rnix trace
-TRACE-ID             SPANS  DURATION  STATUS
-abcdef1234567890     5      12.3s     completed
+TRACE ID                            SPANS    DURATION  ROOT
+──────────────────────────────────────────────────────────────────────
+0f3a9c1e5b7d42688a1c3e5f7092b4d6        2      12.30s  analyzer
 
-$ rnix trace abcdef1234567890 --verbose
-$ rnix trace blame abcdef1234567890
+$ rnix trace 0f3a9c1e5b7d42688a1c3e5f7092b4d6
+Trace: 0f3a9c1e5b7d42688a1c3e5f7092b4d6  |  2 spans  |  12.30s  |  4600 tokens
+
+┌─ analyzer (PID 3)                      12.30s  3400 tok  ok
+└─ writer (PID 4)                         5.10s  1200 tok  ok
+
+$ rnix trace blame 0f3a9c1e5b7d42688a1c3e5f7092b4d6
 ```
 
 ### 4.16 rnix ctx-profile \<pid\> — 上下文用量分析器
@@ -611,44 +655,50 @@ $ rnix ctx-growth 1 --json
 
 ### 4.18 rnix compose — 多智能体编排
 
-管理在 `compose.yaml` 中定义的多智能体工作流。
+管理在 `.rnix/compose.yaml` 中定义的多智能体工作流。详见 [Compose](/zh/guide/compose)。
+
+三个子命令都接受 `-f`、`--file`（默认 `.rnix/compose.yaml`）。
 
 **子命令：`rnix compose up`**
 
-解析 `compose.yaml`，解析依赖关系，按 DAG 顺序启动所有智能体。
+解析 compose 文件和依赖关系，按 DAG 顺序启动所有智能体，并等待全部节点结束。
 
-```
-用法: rnix compose up
-```
-
-| 标志 | 简写 | 类型 | 默认值 | 描述 |
-|------|------|------|--------|------|
-| `--file` | `-f` | `string` | `compose.yaml` | Compose 文件路径 |
+退出码：`0` 全部节点成功，`1` 有节点失败，`2` 文件无效或无法开始运行。
 
 **子命令：`rnix compose down`**
 
-停止 Compose 编排中所有运行中的智能体并释放资源。
+停止由该 compose 文件启动、正在运行或已挂起的智能体，不影响其他进程。
+
+**子命令：`rnix compose resume`**
+
+恢复一个失败或被挂起的节点，然后运行依赖它的节点。其他节点不会重跑。
 
 ```
-用法: rnix compose down
+用法: rnix compose resume --node <name> [flags]
 ```
 
-| 标志 | 简写 | 类型 | 默认值 | 描述 |
-|------|------|------|--------|------|
-| `--file` | `-f` | `string` | `compose.yaml` | Compose 文件路径 |
+| 标志 | 类型 | 默认值 | 描述 |
+|------|------|--------|------|
+| `--node` | `string` | — | 要恢复的 compose 节点（必填） |
+| `--fork` | `bool` | `false` | 以新 UUID 的新进程继续 |
+| `--from-step` | `int` | `0` | 从这一步继续（`0` = 最后一步） |
+| `--dry-run` | `bool` | `false` | 只显示计划，不执行 |
+| `--wait-timeout` | `duration` | `0` | 等待被恢复节点的最长时间（`0` = 不限制） |
 
 **示例：**
 
 ```
 $ rnix compose up
 $ rnix compose up -f my-workflow.yaml
+$ rnix compose resume --node writer
+$ rnix compose resume --node writer --dry-run
 $ rnix compose down
 $ rnix compose down -f my-workflow.yaml --json
 ```
 
 ### 4.19 rnix suspend \<pid\> — 挂起智能体进程
 
-通过发送 SIGPAUSE 信号暂停运行中的智能体进程。推理循环在下一步开始时暂停并阻塞，直到收到 SIGRESUME。进程在暂停期间仍保持 `StateRunning` 状态——这与基于检查点的挂起不同。
+挂起运行中的智能体进程。当前步骤会停下，进度保存到磁盘，进程进入 `Suspended` 状态。在你恢复或终止它之前，它会一直保持挂起，daemon 重启后也一样。
 
 ```
 用法：rnix suspend <pid>
@@ -658,14 +708,14 @@ $ rnix compose down -f my-workflow.yaml --json
 **成功输出：**
 
 ```
-[kernel] PID 1: signal sent (SIGPAUSE)
+Process 1 suspended (checkpoint at step 3)
 ```
 
-**注意：** 要暂停/恢复整个进程树（包括后代进程），请使用 Dashboard 的 `p` 键，它会调用 `SignalTree`。
+要暂停整个进程树，请在 Dashboard 中按 `p`。
 
 ### 4.20 rnix resume \<pid|uuid\> — 恢复进程
 
-从检查点（`Suspended`）**或**历史（`Dead` / `Zombie` / `context_full` / 熔断）恢复一个进程。这是基于检查点/历史的恢复——与恢复 SIGPAUSE 暂停的进程**不同**；后者请使用 SIGRESUME（通过 Dashboard `p` 键或 `rnix kill <pid>` 发送信号 5）。
+让被挂起或已结束（`Zombie` / `Dead`）的进程从保存的对话继续执行。进程会得到新的 PID。运行中的进程不能恢复。该命令需要 daemon 正在运行，执行后立即返回；可用 [`rnix wait`](#rnix-wait) 或 `rnix log` 跟踪进程。
 
 ```
 用法：rnix resume [--fork] [--from-step N] [--new-input <text>] <pid|uuid>
@@ -675,27 +725,40 @@ $ rnix compose down -f my-workflow.yaml --json
 | 标志 | 说明 |
 |------|------|
 | `--fork` | 恢复为一个**新** UUID，而非继承原 UUID。分叉进程会记录 `origin_uuid` 血缘链接，因此原 UUID 仍可独立恢复（Git 式探索）。 |
-| `--from-step N` | 在恢复前将历史回放截断到第 `N` 步（*截断分叉*）。需要历史路径，且与检查点互斥——两者同时满足时返回 `ErrInvalid`。`0` 表示不截断。 |
-| `--new-input <text>` | 在历史上下文恢复完成、继续推理之前，把这段文本作为新的一轮用户输入追加进去——在保留完整既往上下文的同时，用新的输入引导被恢复的进程。_0.11.0 新增。_ |
+| `--from-step N` | 从第 `N` 步而不是最后一步继续。请与 `--fork` 一起使用：不加 `--fork` 时，有检查点的进程只能从检查点所在的步骤继续。`0` 表示最后一步。 |
+| `--new-input <text>` | 在历史上下文恢复完成、继续推理之前，把这段文本作为新的一轮用户输入追加进去——在保留完整既往上下文的同时，用新的输入引导被恢复的进程。|
 
-同时支持 PID（运行中的 daemon 进程）和 UUID（从持久化的检查点或历史恢复）。完整的恢复/分叉模型与 Dashboard 血缘视图详见[进程恢复](/zh/guide/process-resume)。
+**成功输出：**
+
+```
+Process resumed: PID 5 (UUID 019746a0-1234-7000-8000-0000000a1b2c), continuing from step 3
+```
+
+PID 只适用于当前 daemon 知道的进程，UUID 始终可用。脚本和 supervisor 只有在挂起时才能恢复，且不能使用上述标志。完整的恢复/分叉模型与 Dashboard 血缘视图详见[进程恢复](/zh/guide/process-resume)。
 
 ### 4.21 rnix heartbeat — 心跳监控
 
-心跳监控管理。监控器通过检查心跳时间戳来追踪运行中进程的活性。暂停的进程（SIGPAUSE 生效）会被显式跳过——它们在推理循环阻塞期间有意停止发送心跳。
+心跳监控检查运行中的进程是否还有活动迹象。它只报告停滞的进程，不会停止它们。已挂起的进程会被跳过。
 
 **子命令：`rnix heartbeat status`**
 
-显示所有活跃进程的心跳监控状态。
+显示监控状态和当前停滞的进程。
 
 ```
 用法：rnix heartbeat status
-参数：无 (cobra.NoArgs)
+参数：无
+```
+
+```
+Heartbeat Monitor: running
+Check Interval: 30s
+Total Stalled Detected: 0
+No stalled processes.
 ```
 
 ### 4.22 rnix apply \<intent\> — 声明式意图分解
 
-声明一个高层意图。系统将其分解为子意图树（Intent Tree），每个子意图映射到一个或多个智能体进程。
+声明一个高层意图。系统将其分解为子意图树（Intent Tree），每个子意图映射到一个或多个智能体进程。在终端里会先列出子任务并询问是否执行；加 `--yes` 或 `--json`，或不在终端里时，直接执行。
 
 ```
 用法: rnix apply <intent>
@@ -741,12 +804,22 @@ $ rnix apply "add comments feature" --update intent-1
 参数: 无
 ```
 
+**子命令：`rnix intent resume <intent-id>`**
+
+继续执行状态为 `interrupted` 的意图，例如它被挂起或 daemon 停止之后。启动该意图的进程会被恢复，已完成的子任务不会重跑。
+
+```
+用法: rnix intent resume <intent-id>
+参数: <intent-id> — 意图标识符（恰好 1 个参数）
+```
+
 **示例：**
 
 ```
 $ rnix intent status
 $ rnix intent status intent-1
 $ rnix intent list --json
+$ rnix intent resume intent-1
 ```
 
 ### 4.24 rnix skill — 技能包管理
@@ -755,7 +828,7 @@ $ rnix intent list --json
 
 **子命令：`rnix skill install <name> [name...]`**
 
-从社区技能注册中心下载并安装一个或多个技能。
+从社区技能注册中心下载并安装一个或多个技能。在项目内安装到 `.rnix/skills/`，否则安装到 `~/.config/rnix/skills/`。任一技能失败时退出码为 `1`。
 
 ```
 用法: rnix skill install <name> [name...]
@@ -779,7 +852,7 @@ $ rnix intent list --json
 
 **子命令：`rnix skill update [name...]`**
 
-检查更新并从社区注册中心更新已安装的技能。不带参数时更新所有已安装的社区技能。
+检查更新并从社区注册中心更新已安装的技能。不带参数时更新所有已安装的社区技能。每个技能在原来的安装位置更新。
 
 ```
 用法: rnix skill update [name...]
@@ -792,7 +865,7 @@ $ rnix intent list --json
 
 ```
 用法: rnix skill list
-参数: 无 (cobra.NoArgs)
+参数: 无
 ```
 
 | 标志 | 类型 | 默认值 | 描述 |
@@ -805,7 +878,7 @@ $ rnix intent list --json
 **示例：**
 
 ```
-$ rnix skill install code-analysis
+$ rnix skill install my-skill
 $ rnix skill search code
 $ rnix skill update
 $ rnix skill list
@@ -813,7 +886,7 @@ $ rnix skill list
 
 ### 4.25 rnix run \<script.ash\> — AgentShell 脚本运行器
 
-读取并执行 AgentShell 脚本文件。支持 shebang（`#!/usr/bin/env rnix run`）直接执行。
+读取并执行 AgentShell 脚本文件。支持 shebang（`#!/usr/bin/env -S rnix run`）直接执行。
 
 ```
 用法: rnix run <script.ash> [args...]
@@ -827,13 +900,16 @@ $ rnix skill list
 | `RNIX_SCRIPT_FILE` | 脚本文件的绝对路径 |
 | `RNIX_SCRIPT_DIR` | 包含脚本的目录 |
 | `RNIX_ARGS` | 所有脚本参数以空格连接 |
-| `RNIX_ARG_N` | 按索引获取单个参数（从 0 开始） |
+| `RNIX_ARG_0`、`RNIX_ARG_1`… | 按索引获取单个参数（从 0 开始） |
+
+只有传了参数才会设置 `RNIX_ARGS` 和 `RNIX_ARG_*`。用 `Ctrl+C` 中断脚本时，脚本会暂停，`rnix` 以 `130` 退出，并打印恢复和终止它的命令。
 
 **示例：**
 
 ```
 $ rnix run deploy.ash
-$ rnix run deploy.ash --env staging
+$ rnix run deploy.ash staging
+$ rnix run deploy.ash -- --env staging  # 以 "-" 开头的参数写在 "--" 之后
 $ ./deploy.ash  # 配合 shebang 和 chmod +x
 ```
 
@@ -852,21 +928,26 @@ $ ./deploy.ash  # 配合 shebang 和 chmod +x
 |------|------|--------|------|
 | `--port` | `int` | `8080` | HTTP 监听端口 |
 
-服务器绑定到 `127.0.0.1`（仅本地访问）。从全局 `providers.yaml` 配置加载提供商，执行健康检查，并在收到 SIGINT/SIGTERM 时进行 5 秒优雅关闭。
+服务器绑定到 `127.0.0.1`（仅本地访问），从全局 `providers.yaml` 加载提供商，一直运行到被中断，关闭时最多等待 5 秒。
+
+每个请求都要带上 `Authorization: Bearer <key>`。key 取自 `RNIX_SERVE_TOKEN`；没有设置时，每次运行会生成一个新 key 并打印出来。
+
+端点：`POST /v1/chat/completions`（同步和 SSE 流式）和 `GET /v1/models`。`model` 参数支持 `provider:model` 格式。
 
 **示例：**
 
 ```
 $ rnix serve --port 3000
 Serving 2 providers on http://127.0.0.1:3000
+API key for this run: <key> (set RNIX_SERVE_TOKEN to keep the same key)
 ```
 
-### 4.27 rnix agtest \[file-or-dir\] — 智能体行为测试 {#rnix-agtest}
+### 4.27 rnix agtest \<file-or-dir\> — 智能体行为测试 {#rnix-agtest}
 
 运行以 YAML 文件定义的声明式智能体行为回归测试。
 
 ```
-用法: rnix agtest [file-or-dir]
+用法: rnix agtest <file-or-dir>
 参数: <file-or-dir> — 单个 YAML 文件或包含 *.yaml 文件的目录（恰好 1 个参数）
 ```
 
@@ -876,16 +957,18 @@ Serving 2 providers on http://127.0.0.1:3000
 |------|------|--------|------|
 | `--dry-run` | `bool` | `false` | 仅解析和验证，不执行测试 |
 | `--timeout` | `int64` | `60000` | 每个测试用例的全局超时时间（毫秒） |
-| `--tier1` | `bool` | `false` | 强制执行 Tier1 纪律（`agtest.ValidateTier1`）：断言非空、只允许 `output` / `syscalls` 断言（禁止 `quality`）、且使用 `replay` provider。违反纪律的用例集会在执行前被拒绝。_0.11.0 新增。_ |
+| `--tier1` | `bool` | `false` | 强制执行 Tier1 纪律（`agtest.ValidateTier1`）：断言非空、只允许 `output` / `syscalls` 断言（禁止 `quality`）、且使用 `replay` provider。违反纪律的用例集会在执行前被拒绝。 |
 
 **输出（文本模式）：**
 
 ```
 [agtest] running 3 test case(s)...
 
-  + test-greeting (1.2s)
-  x test-analysis (3.5s)
-    exit_code: expected 0, got 1
+  ✓ test-greeting (1.2s)
+  ✗ test-analysis (3.5s)
+    output: output does not contain "security"
+      expected: security
+      actual: ...
   - test-skip (skipped)
 
 [agtest] 3 total, 1 passed, 1 failed, 1 skipped, 0 errors (4.7s)
@@ -900,7 +983,7 @@ $ rnix agtest tests/ --timeout 120000 --json
 $ rnix agtest tests/agtest/tier1/ --tier1        # PR 门禁纪律
 ```
 
-**子命令：`rnix agtest import <uuid>`** _（0.11.0 新增）_
+**子命令：`rnix agtest import <uuid>`**
 
 把一次已落盘的进程运行转成 Tier1 回归用例骨架——这是"失败 → 用例"工作流，用来闭合回归回路。它**直接从磁盘读取**进程的 `steps.jsonl` / `proc-info.json` / `events.jsonl`（无需 daemon），生成一对"用例文件 + 回放响应脚本"供人工 review。
 
@@ -983,7 +1066,7 @@ Lineage for PID 42
 
 ```
 用法: rnix topology
-参数: 无 (cobra.NoArgs)
+参数: 无
 ```
 
 **输出部分：**
@@ -1049,7 +1132,7 @@ $ rnix synergy list --json
 
 ```
 用法: rnix immune status
-参数: 无 (cobra.NoArgs)
+参数: 无
 ```
 
 **输出内容：** 运行状态、档案数量、活跃监控器、威胁记忆、行为档案表（智能体模板、样本数、token 速率、持续时间、最后更新时间）、告警及修复操作、被挂起的进程列表。
@@ -1072,7 +1155,7 @@ $ rnix synergy list --json
 参数: [agent-name] — 可选的智能体名称（0 或 1 个参数）
 ```
 
-**子命令：`rnix immune forget [template]`**（0.13.0 新增）
+**子命令：`rnix immune forget [template]`**
 
 从免疫威胁库中删除已学到的威胁签名。签名是从误报中学来时，用它纠正。
 
@@ -1092,6 +1175,7 @@ $ rnix synergy list --json
 ```
 $ rnix immune status
 Immune Daemon: running (uptime: 5m30s)
+Mode: enforce
 Security: OK
 Profiles: 3
 Active Monitors: 2
@@ -1099,10 +1183,10 @@ Threat Memory: 0 signatures
 
 $ rnix immune resume 42
 $ rnix immune similarity code-analyst
-$ rnix immune forget sa-orchestrator --metric Shutdown
+$ rnix immune forget sa-orchestrator --metric Write
 ```
 
-### 4.33 rnix config — 配置管理
+### 4.33 rnix config — 配置管理 {#rnix-config}
 
 查看活跃的 daemon 配置。
 
@@ -1114,41 +1198,41 @@ $ rnix immune forget sa-orchestrator --metric Shutdown
 
 **子命令：`rnix config show`**
 
-显示活跃的特性档案和各项特性 flag。优先连接运行中的 daemon；daemon 未运行时回退读取本地配置文件。
+显示活跃的特性档案和各项特性 flag。优先连接运行中的 daemon；daemon 未运行时回退读取全局配置文件（`~/.config/rnix/config.yaml`）。
 
 ```
 用法: rnix config show
-参数: 无 (cobra.NoArgs)
+参数: 无
 ```
 
 **Daemon 运行时输出示例：**
 
 ```
 Feature Profile: adaptive
-  compaction:      true
-  diff_memory:     true
-  discover_skill:  true
-  immune:          false
-  planning:        true
-  replan:          true
-  spawn:           true
-  specialize:      true
-  stem_matcher:    true
+  compaction:     true
+  diff_memory:    true
+  discover_skill: true
+  immune:         false
+  planning:       true
+  replan:         true
+  spawn:          true
+  specialize:     true
+  stem_matcher:   true
 ```
 
 **Daemon 未运行时回退输出示例：**
 
 ```
 Feature Profile: full (from config, daemon not running)
-  compaction:      true
-  diff_memory:     true
-  discover_skill:  true
-  immune:          true
-  planning:        true
-  replan:          true
-  spawn:           true
-  specialize:      true
-  stem_matcher:    true
+  compaction:     true
+  diff_memory:    true
+  discover_skill: true
+  immune:         true
+  planning:       true
+  replan:         true
+  spawn:          true
+  specialize:     true
+  stem_matcher:   true
 ```
 
 Feature flag 始终按字母序列出。
@@ -1176,7 +1260,7 @@ Feature flag 始终按字母序列出。
 
 ```
 用法：rnix mcp list
-参数：无（cobra.NoArgs）
+参数：无
 ```
 
 **子命令：`rnix mcp test <name>`**
@@ -1203,7 +1287,7 @@ Feature flag 始终按字母序列出。
 
 ```
 用法：rnix mcp reload
-参数：无（cobra.NoArgs）
+参数：无
 ```
 
 ---
@@ -1220,18 +1304,20 @@ Feature flag 始终按字母序列出。
 
 **子命令：`rnix check mcp`**
 
-检查主机是否具备运行 `mcp.yaml` 中声明的 MCP 服务器所需的二进制。默认探测 `node` + `npx`；若任一服务器引用了 `playwright`，则额外探测 Chromium 安装（`npx playwright install chromium`）。报告 `pass` / `warn` / `fail` 状态——`fail` 以 `1` 退出。
+检查主机是否具备运行全局 `mcp.yaml` 中声明的 MCP 服务器所需的二进制。默认探测 `node` + `npx`；若任一服务器引用了 `playwright`，则额外探测 Chromium 安装（`npx playwright install chromium`）。报告 `pass` / `warn` / `fail` 状态——`fail` 以 `1` 退出。
 
 ```
 用法：rnix check mcp
-参数：无（cobra.NoArgs）
+参数：无
 ```
 
 ---
 
 ### 4.36 rnix doctor — LLM Provider 健康诊断 {#rnix-doctor}
 
-对 rnix 配置和每个已配置的 LLM provider 运行环境健康检查。这是 [`rnix check`](#rnix-check)（聚焦 MCP 等子系统前置条件）的 LLM provider 对应物。它报告 cwd、命令可达性、认证模式，并在带 `--probe` 时对每个 provider 触发一次 live `"Respond with hello."` 探测。报告 `pass` / `warn` / `fail` 状态。API Key 按 spawn 相同的规则从项目 `.env` 文件解析（`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`，再回退到 daemon 环境），只写在 `.env` 里的 key 不会再被报告为未设置。
+对 rnix 配置和每个已配置的 LLM provider 运行环境健康检查。这是 [`rnix check`](#rnix-check)（聚焦 MCP 等子系统前置条件）的 LLM provider 对应物。它报告 cwd、命令可达性、认证模式，并在带 `--probe` 时对每个 provider 触发一次 live `"Respond with hello."` 探测。报告 `pass` / `warn` / `fail` 状态。API Key 按 spawn 相同的规则从项目 `.env` 文件解析（`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`，再回退到 daemon 环境），只写在 `.env` 里的 key 也能找到。项目级提供商同样会被检查。
+
+**退出码：** `0` 通过／`1` 失败／`2` 只有警告。
 
 ```
 用法：rnix doctor [--probe] [--provider <name>] [--json]
@@ -1256,7 +1342,7 @@ rnix doctor --json             # 机器可读输出
 
 ### 4.37 rnix gc — 回收进程数据 {#rnix-gc}
 
-删除 `.rnix/data/steps/<uuid>/` 下超出当前保留策略（`~/.config/rnix/config.yaml` 中的 `gc.retention_days` / `gc.max_entries`）的已终止进程数据。Running 和 Suspended 进程**永不**参与回收——gc 不会杀掉运行中的工作。批量操作（候选超过 100）会提示确认，除非提供 `--force` 或 `--json`。
+删除超出保留策略的已结束进程数据（默认位于 `~/.local/share/rnix/`）。保留策略是 `~/.config/rnix/config.yaml` 中的 `gc.retention_days` 和 `gc.max_entries`；两者都没设时，进程数据永久保留。需要 daemon 正在运行。Running 和 Suspended 进程**永不**参与回收——gc 不会杀掉运行中的工作。批量操作（候选超过 100）会提示确认，除非提供 `--force` 或 `--json`。
 
 ```
 用法：rnix gc [--dry-run] [--force] [--json]
@@ -1279,219 +1365,65 @@ rnix gc --json           # 机器可读输出（隐含 --force）
 
 ---
 
-
-### 9.1 rnix top — 实时进程监控
-
-```
-用法: rnix top
-```
-
-TUI 实时显示进程树状关系、状态、token 消耗和执行进度。支持交互操作（kill、strace、详情查看）。
-
-### 9.2 rnix log — 推理日志
-
-```
-用法: rnix log <pid> [--filter <category>]
-类别: think | tool | output
-```
-
-按 `[think]`/`[tool]`/`[output]` 三段式分类显示推理日志。
-
-### 9.3 rnix compose — 多智能体编排
-
-```
-用法: rnix compose up [--json]
-      rnix compose down
-```
-
-`up` 按 `compose.yaml` 启动 DAG 工作流。`down` 终止所有进程并清理资源。
-
-### 9.4 rnix skill — Skill 包管理
-
-```
-用法: rnix skill install <name>
-      rnix skill search <keyword>
-      rnix skill update [name]
-      rnix skill list
-```
-
-### 9.5 rnix gdb — 交互式调试
-
-```
-用法: rnix gdb <pid>
-```
-
-GDB 风格交互式调试器，支持断点（syscall/reasoning/quality/budget）、单步执行、状态检查和运行时参数热修改。
-
-子命令：`break`、`continue`、`step`、`inspect`、`set`、`detach`
-
-### 9.6 rnix record / replay — 时间旅行调试
-
-```
-用法: rnix record start|stop <pid>
-      rnix record list
-      rnix replay <record-id>
-```
-
-完整执行录制（syscall + LLM 调用 + 上下文快照）。回放支持正向/反向导航、上下文 diff、fork-continue 分支探索。
-
-### 9.7 rnix trace / blame — 分布式追踪
-
-```
-用法: rnix trace <trace-id>
-      rnix trace blame <trace-id>
-```
-
-跨进程因果链追踪。`blame` 自动分析耗时最长、token 最高或出错的关键路径。
-
-### 9.8 rnix ctx-profile — 上下文分析
-
-```
-用法: rnix ctx-profile <pid>
-```
-
-分析上下文使用情况：活跃/温/冷/泄漏分类、最大消费者识别、增长趋势预测。
-
-### 9.9 rnix agtest — 推理回归测试
-
-```
-用法: rnix agtest <file-or-dir> [--dry-run] [--timeout <ms>] [--json] [--verbose]
-```
-
-声明式 YAML 测试用例，三种断言类型（reasoning/syscall/quality），支持批量运行和 CI 集成。
-
-### 9.10 rnix dashboard — 可视化调试面板
-
-```
-用法: rnix dashboard [--replay <record-id>]
-```
-
-多窗格 TUI：智能体树、追踪时间线、上下文热力图。支持离线回放。
-
-### 9.11 rnix intent — 声明式意图
-
-```
-用法: rnix intent status
-      rnix intent list
-```
-
-LLM 驱动的意图分解 + Reconciler 持续调和。`status` / `list` 查看意图状态。声明新意图请使用顶层 `rnix apply "<description>"`（见 §4.22）。
-
-### 9.12 rnix serve — LLM 网关
-
-```
-用法: rnix serve [--port <port>]
-默认: localhost:8080
-```
-
-OpenAI 兼容 HTTP 服务器。端点：`/v1/chat/completions`（同步 + SSE 流式）、`/v1/models`。model 参数支持 `provider:model` 复合格式路由。
-
-### 9.14 rnix immune — 安全监控
-
-```
-用法: rnix immune status
-```
-
-显示 Immune Daemon 状态：监控进程数、活跃告警、已挂起进程、威胁记忆库条目。
-
-### 9.15 rnix reputation — 声誉系统
-
-```
-用法: rnix reputation [agent-name]
-```
-
-查看 Agent 模板的历史表现：成功率、token 效率、SLA 达标率、声誉评分。
-
-### 9.16 rnix lineage — 分化谱系
-
-```
-用法: rnix lineage <pid>
-```
-
-查看干细胞智能体的完整分化路径：基底 → 自动匹配的 Skill → 运行时加载的 Skill。
-
-### 9.17 rnix topology — 协作拓扑
-
-```
-用法: rnix topology
-```
-
-显示智能体协作拓扑图：协作频率、能力重叠度、强化路径。
-
-### 9.18 rnix synergy — Skill 协同
-
-```
-用法: rnix synergy list
-```
-
-显示已知有效的 Skill 组合及其历史表现提升数据。
-
-### 9.19 rnix run — AgentShell 脚本
-
-```
-用法: rnix run <script.ash>
-```
-
-执行 AgentShell 脚本文件。支持 shebang `#!/usr/bin/env rnix run`。
-
-### 9.20 rnix config — 配置管理
-
-```
-用法: rnix config show
-```
-
-显示活跃的特性档案和各项 flag。连接 daemon 获取实时状态；daemon 未运行时回退读取配置文件。
-
----
-
-### 9.21 rnix mcp — MCP 服务器检查
-
-```
-用法：rnix mcp list | test <name> | logs <name>
-```
-
-检查 daemon 上的 MCP 挂载：`list` 列出活动挂载、`test` 对已配置服务器做 4 阶段探测、或 `logs` 查看服务器捕获的 stderr。详见 [§4.34](#rnix-mcp)。
-
----
-
-### 9.22 rnix check — 子系统诊断
-
-```
-用法：rnix check mcp
-```
-
-验证某子系统的主机前置条件（`mcp`：node、npx、可选 Chromium）。报告 `pass` / `warn` / `fail`。详见 [§4.35](#rnix-check)。
-
----
-
 ## 10. VFS 路径扩展
 
 ### 10.1 /dev/llm/* — 多 Provider 设备
 
-通过 `providers.yaml` 动态注册。每个 provider 一个 VFS 路径：
+`providers.yaml` 中的每个 provider 注册为 `/dev/llm/<name>`。`rnix init` 会创建以下三个：
 
-| 路径 | 驱动类型 | 说明 |
-|------|---------|------|
-| `/dev/llm/claude` | CLI | Claude Code CLI |
-| `/dev/llm/cursor` | CLI | Cursor CLI |
-| `/dev/llm/qwen` | CLI | Qwen Code CLI |
-| `/dev/llm/ollama` | HTTP API | Ollama (本地) |
-| `/dev/llm/groq` | HTTP API | Groq Cloud |
-| `/dev/llm/deepseek` | HTTP API | DeepSeek API |
-| `/dev/llm/gemini` | 原生 API | Google Gemini |
-| `/dev/llm/openai` | 官方 SDK | OpenAI GPT-4/GPT-4o |
-| `/dev/llm/anthropic-api` | 官方 SDK | Anthropic Claude (API) |
-| `/dev/llm/<custom>` | HTTP API | 任意 OpenAI 兼容 API |
+| 路径 | 驱动 | 说明 |
+|------|------|------|
+| `/dev/llm/deepseek` | `openai` | DeepSeek API（默认 provider） |
+| `/dev/llm/claude` | `claude-cli` | Claude Code CLI |
+| `/dev/llm/cursor` | `cursor-cli` | Cursor CLI |
+
+可用以下驱动添加自己的 provider：`claude-cli`、`cursor-cli`、`qwen-cli`、`codex-cli`、`openai`（也用于 OpenAI 兼容 API）、`openai-responses`、`anthropic` 和 `gemini`。详见 [LLM 提供商](/zh/guide/llm-providers)。
 
 ### 10.2 /mnt/mcp/* — MCP 挂载点
 
-Spawn 时自动挂载，格式 `/mnt/mcp/{pid}-{serverName}`。子路径映射到 MCP 协议操作（详见 §2 VFS 路径规范中的 MCP 子路径表）。
+Spawn 时自动挂载，格式 `/mnt/mcp/{pid}-{serverName}`。子路径映射到 MCP 协议操作（子路径见 [VFS 路径规范](/zh/reference/vfs)）。
+
+### 10.3 /dev/memory/* — 记忆设备
+
+智能体的持久知识管理，有三个子设备：
+
+| 路径 | 工具 | 说明 |
+|------|------|------|
+| `/dev/memory/commit` | `MemoryCommit` | 写入持久知识条目（add/replace/remove/snapshot/capacity） |
+| `/dev/memory/recall` | `MemoryRecall` | 检索历史对话和提取出的知识（只读） |
+| `/dev/memory/profile` | `MemoryProfile` | 管理用户画像（角色、偏好、专长） |
+
+请求格式详见 [VFS 路径规范](/zh/reference/vfs)。
+
+### 10.4 /dev/tasks — 任务管理
+
+智能体的任务列表，工具为 `TaskCreate`、`TaskUpdate`、`TaskList` 和 `TaskGet`。
+
+### 10.5 /dev/tty — 向用户提问
+
+智能体可在执行中用 `AskUserQuestion` 向用户提问，并等待回答。
+
+### 10.6 /dev/skills/manage — 动态技能管理
+
+智能体可用 `SkillManage` 创建、修改或删除技能。
+
+### 10.7 /dev/web — 网页访问
+
+`WebFetch` 抓取 URL 并把 HTML 转为 markdown；`WebSearch` 搜索网页，支持按域名过滤。
+
+### 10.8 /dev/lsp — LSP 代码智能
+
+通过语言服务器提供代码智能，支持 `goToDefinition`、`findReferences`、`hover`、`documentSymbol` 等操作。
+
+### 10.9 /dev/cron — 定时任务
+
+用 `CronCreate`、`CronList` 和 `CronDelete` 管理定时任务。任务触发时，会以配置的意图启动一个新的智能体进程。
 
 ---
 
 ## 11. 扩展类型参考
 
-### 11.1 Signal 完整定义（Phase 2 更新）
+### 11.1 信号
 
 | 常量 | 值 | 说明 |
 |------|-----|------|
@@ -1503,19 +1435,29 @@ Spawn 时自动挂载，格式 `/mnt/mcp/{pid}-{serverName}`。子路径映射�
 
 ### 11.2 统一推理循环
 
-单一 `reasonStep` 循环，LLM 每步自主选择 ActionType：tool_call、plan、spawn、complete、specialize、replan、text。`planning: true/false`（默认 true）配置是否注入 plan 指引。内置熔断机制：连续 3 次 tool_call/spawn 失败自动终止。
+LLM 每步自主选择下一步动作：`tool_call`、`plan`、`spawn`、`complete`、`specialize`、`discover_skill`、`replan` 或 `text`。`agent.yaml` 中的 `planning: true/false`（默认 true）控制是否提供规划能力。
 
-### 11.3 ExitStatus 退出码约定（完整）
+熔断机制：连续 3 次相同的工具错误（超时为 8 次），或累计 6 次工具错误，进程就会结束。`NOT_FOUND` 和 `PERMISSION` 错误不计入，每次成功会减少累计次数。
 
-| Code | Reason | 说明 |
+### 11.3 进程退出码 {#process-exit-codes}
+
+下表是智能体进程的退出码，[`rnix wait`](#rnix-wait) 返回的就是它。`rnix` 命令自身的退出码见 4.1 节。
+
+| 退出码 | 原因 | 说明 |
 |------|--------|------|
-| `0` | `"completed"` | 正常完成 |
-| `1` | `"unexpected exit"` | 意外退出 |
-| `1` | `"max steps exceeded"` | 超过最大推理步数 |
-| `1` | 错误描述 | 推理过程中出错 |
-| `2` | `"budget_exhausted"` | 累计 token 预算超限（`max_tokens`），自暂停 |
-| `2` | `"max_turns_reached"` | 超过最大推理轮次，自暂停 |
-| `2` | `"loop_detected"` | 同一动作反复得到相同结果（`loop_threshold` 的 2 倍），自暂停 |
-| `2` | `"quota_exhausted"` | 提供商额度窗口耗尽（或所需等待超过重试预算），挂起；提供商声明了重置时间时到点自动恢复，否则需手动 resume |
-| `2` | `"user_suspended"` | 用户发起的暂停（SIGPAUSE） |
-| `3` | `"context_full"` | 单步输入 token 超过 `context_budget`，自暂停（可通过 resume 恢复） |
+| `0` | `completed` | 正常完成 |
+| `1` | `completed_with_N_failed_children` | 进程已完成，但有 N 个子进程失败 |
+| `1` | `circuit_breaker: ...` | 工具错误过多 |
+| `1` | `max steps exceeded` | 达到 `--max-steps` 上限 |
+| `1` | `interrupted` | 进程被信号停止 |
+| `1` | `no answer: ...` / `empty_llm_response` | 模型没有返回可用的回答 |
+| `1` | 错误描述 | 其他错误 |
+| `2` | `suspended: budget_exhausted` | 达到 token 或费用上限 |
+| `2` | `suspended: loop_detected` | 同一动作反复得到相同结果（`loop_threshold` 的 2 倍） |
+| `2` | `suspended: quota_exhausted` | 提供商额度用尽。提供商给出重置时间时到点自动恢复，否则需手动恢复 |
+| `2` | `suspended: user_suspended` | 被用户挂起 |
+| `2` | `suspended: daemon_shutdown` | daemon 已停止，再次启动后自动恢复 |
+| `2` | `max_turns_reached` | CLI 类提供商的智能体用完了轮次，进程已结束 |
+| `3` | `suspended: context_full` | 上下文已满，压缩后仍放不下 |
+
+被挂起的进程会保留进度，可用 `rnix resume` 继续。

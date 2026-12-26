@@ -1,52 +1,51 @@
 # 调试（strace 与 gdb）
 
-Rnix 提供了一套受 Unix 和 GDB 启发的全面调试工具包，支持在 syscall 级别深度检视 AI 智能体的行为。
+Rnix 提供两个仿照 Unix 同名工具的调试命令：`strace` 显示进程做了什么，`gdb` 可以让进程停下来并查看内部状态。
 
 ---
 
 ## strace — 系统调用追踪
 
-实时追踪智能体的每一次 syscall，可在任意终端执行。
+在任意终端追踪智能体的每一次 syscall：
 
 ```bash
 $ rnix strace <pid>
-[strace] attached to PID 1 (state: running)
-[  0.013s] Open(path="/dev/llm/claude") → 3    1ms
-[  0.014s] Write(fd=3, size=1234) → <nil>    5.20s  ← LLM call
-[  5.214s] Read(fd=3, length=65536) → 892B    2ms
-[  5.216s] Open(path="/dev/fs/./src/main.go") → 4    1ms
-[  5.217s] Write(fd=4, size=56) → <nil>    0µs
-[  5.217s] Read(fd=4, length=1048576) → 2048    1ms
+[strace] attached to PID 1
+[  0.013s] Open(flags=2, path="/dev/llm/claude") → 3    1ms  ← LLM call
+[  5.214s] Write(fd=3, model="sonnet", reasoning_effort="", size=1234) → <nil>    5.20s  ← slow op
+[  5.216s] Read(fd=3, length=1048576) → 892    2ms
+[  5.217s] Open(flags=0, path="/dev/fs/src/main.go") → 4    1ms
+[  5.218s] Read(fd=4, length=1048576) → 2048    1ms
 [  5.218s] Close(fd=4) → <nil>    0µs
 [strace] detached from PID 1 (process exited)
 ```
 
-**主要特性：**
-- 跨终端附加 — 在任意终端追踪任意进程
-- 自动标注 — `/dev/llm/` 操作标注 `← LLM call`，超过 1 秒的操作标注 `← slow operation`
-- 非阻塞 — 事件缓冲区（256）满时静默丢弃，不会阻塞智能体
-- 三种输出模式：默认（格式化）、`--verbose`（完整参数）、`--json`（机器可读）
-- SIGINT 仅分离追踪，不影响被追踪的进程
+- **随时可用** — 运行中的进程实时显示事件，已结束的进程显示记录下来的事件。
+- **标注** — `← LLM call` 表示打开 LLM 设备，`← slow op` 表示耗时超过一秒。
+- **错误** — 失败的调用显示为红色，结果为 `err(...)`。终端不支持颜色时，该行以 `[ERR]` 开头。
+- **不会拖慢智能体** — 终端来不及显示时会丢弃事件，并用一行 `EventsDropped` 给出丢弃的数量。
+- **输出** — 参数超过 50 个字符会截断；`--verbose` 完整显示参数，并逐条显示流式响应的片段。`--json` 每行输出一个 JSON 对象。
+- `Ctrl+C` 只结束追踪，进程继续运行。
 
 ---
 
 ## 原始 LLM I/O {#raw-llm-io}
 
-`strace` 告诉你发生了一次 LLM 调用；`--raw` 则告诉你究竟发送和收到了什么。对每一次 LLM 调用，Rnix 都能记录原始的请求与响应，供事后回放：
+`strace` 告诉你发生了一次 LLM 调用；`--raw` 则告诉你究竟发送和收到了什么。Rnix 会记录每次 LLM 调用的原始请求与响应：
 
-- **API 类提供商** —— HTTP 请求（URL、headers、body）与响应，`reasoning_effort`、`thinking_budget` 等参数原样可见。
-- **CLI 类提供商** —— 完整的命令调用（参数与 stdin），以及 stdout、stderr 和退出码。
+- **API 类提供商** — HTTP 请求（URL、headers、body）与响应，`reasoning_effort`、`thinking_budget` 等参数原样可见。
+- **CLI 类提供商** — 完整的命令（参数与 stdin），以及 stdout、stderr 和退出码。CLI 在一次调用中跑完整个会话，因此只有步骤 1 的一条记录。
 
 ```bash
 $ rnix strace <pid> --raw            # 所有已捕获的 LLM 调用
 $ rnix strace <pid> --raw --step 3   # 单个推理步骤
+$ rnix strace <pid> --raw --uuid <uuid>   # 改用 UUID 指定进程
 ```
 
-**要点：**
-- 凭证（authorization header、API key、token）在写入前会被自动脱敏。
-- 捕获默认开启，受大小上限约束，并遵循与其他进程历史相同的保留策略——因此对运行中和已结束的进程都适用。
-- **失败调用同样会被记录** —— 出错的调用会带 `outcome: error` 标记与错误文本一并捕获，在响应段之前渲染为一行 `⚠ outcome: error — <error>`。失败恰恰是最需要取回真实请求的时刻，因此「primary 失败 + fallback 成功」会为同一 step 留下两条记录。
-- 同一批捕获也可从 Dashboard inspector 的 **Raw I/O** 视图以及 IPC 获取，三者共用同一后端。
+- headers 和命令参数中的凭证在写入前会脱敏，提示词和响应则原样保存。
+- 记录默认开启，每条记录有大小上限。默认删除 30 天未写入的文件；合计超过 10 GB 时，从最旧的删起。
+- **失败的调用同样会记录**，在响应上方显示一行 `⚠ outcome: error — <error>`。如果随后由 fallback 模型完成，该步骤就有两条记录。`--step` 显示最后一条，不带 `--step` 则两条都显示。
+- 同样的记录也可在仪表盘 [步骤检视器](/zh/guide/dashboard#步骤检视器) 的 **Raw I/O** 中查看。
 
 `raw_capture` 配置键见 [配置 › 原始请求记录](/zh/guide/configuration#raw-capture)。
 
@@ -54,124 +53,119 @@ $ rnix strace <pid> --raw --step 3   # 单个推理步骤
 
 ## 编排退出码
 
-当一个进程编排子任务时，其退出码反映的是**真实**失败，而非偶发噪声。自 0.11.0 起：
+运行子任务的进程，其退出码反映是否真的出了问题：
 
-- 成功完成的进程**不再仅因一次被处理的、非致命的工具错误就报告失败的退出码**。一次出错但已被恢复的工具调用，本身不会让父进程失败。
-- 失败改由真实信号驱动：真正的子任务失败，或**重复**的工具错误触发累积工具错误熔断器。
+- 智能体已处理的工具错误不会让进程失败。
+- 只要有子进程或子任务失败，父进程就以 1 退出，即使它完成了自己的工作。
+- 反复的工具错误会以退出码 1 结束进程：同一工具连续三次出现同样的错误，或累计六次错误（每次成功会抵消一次）。超时的容忍度更高，连续八次才结束。「未找到」和「权限不足」属于答复而非故障，不计入。
 
-这使得非零退出码成为「确实出了问题」的可靠信号，`rnix wait` 与 CI 闸门因此可以信任它。
+因此 `rnix wait` 和 CI 任务可以信任退出码。
 
 ---
 
 ## gdb — 交互式调试器
 
-附加到运行中的智能体，进行断点、单步执行和运行时状态检视的交互式调试。
+附加到运行中的智能体，设置断点、单步执行，并在运行中修改它。
 
 ### 附加 / 分离
 
-```bash
+```
 $ rnix gdb <pid>
-[gdb] attached to PID 1 (state: running, step 3/10)
-(rnix-gdb) help
-  break <type> [args]  - Set breakpoint
-  continue             - Resume execution
-  step [syscall|reason] - Step forward
-  inspect <target>     - Inspect state
-  set <target> <value> - Modify runtime parameter
-  detach               - Detach and resume
-(rnix-gdb)
+[gdb] attaching to PID 1...
+[gdb] attached to PID 1 (state=running, intent="Analyze code quality")
+[gdb] skills: code-analysis
+[gdb] tokens used: 1450
+[gdb] type 'help' for commands, 'detach' to disconnect
+
+gdb>
 ```
 
-分离后智能体将继续正常运行。
+进程必须处于运行状态，每个进程同时只能有一个 gdb 会话。附加期间会不断显示 syscall 和推理日志。`detach`、`quit` 或 `Ctrl+C` 结束会话，清除你设置的断点，智能体继续运行。
 
 ### 断点类型
 
-四种断点类型覆盖不同的调试场景：
-
-| 类型 | 语法 | 触发条件 |
+| 类型 | 语法 | 何时停下 |
 |------|------|---------|
-| **Syscall** | `break syscall Open` | 当特定 syscall 被调用时 |
-| **Reasoning** | `break reason` | 在每次 LLM 调用之前 |
-| **Quality** | `break quality "must contain code examples"` | 当输出未通过质量检查时 |
-| **Budget** | `break budget 5000` | 当 token 消耗达到阈值时 |
+| **Syscall** | `break syscall Open` | 每次调用该 syscall 时 |
+| **Reasoning** | `break reasoning` | 每个推理步骤之前 |
+| **Quality** | `break quality --pattern <regex>` | 响应匹配该正则表达式时 |
+| | `break quality --eval <text>` | 响应**不**包含该文本时 |
+| **Budget** | `break budget 5000` | 进程用掉这么多 token 时，只触发一次 |
 
-**Quality 断点** 支持两种评估模式：
-- **模式匹配** — 输出必须包含/不包含的关键词或正则表达式
-- **LLM 评估** — 由轻量模型（haiku）评估自然语言质量标准，不满足时触发
+正则表达式和文本必须是不含空格的一个词。
 
 ```
-(rnix-gdb) break syscall Write
-Breakpoint 1 set: syscall Write
-(rnix-gdb) break quality "output must include error handling recommendations"
-Breakpoint 2 set: quality (LLM-evaluated)
-(rnix-gdb) continue
-[breakpoint 1] Write(fd=3, size=2048) at step 4
-(rnix-gdb)
+gdb> break syscall Write
+[gdb] breakpoint 1 set
+gdb> continue
+[gdb] resumed
+
+[gdb] breakpoint hit: syscall breakpoint hit: Write
+[gdb] breakpoint ID: 1
 ```
+
+`info breakpoints` 列出断点，`delete <id>` 删除断点，`continue` 让停下的进程继续运行。
 
 ### 单步执行
 
-逐个 syscall 或逐个推理步骤执行智能体：
+`step` 运行到下一个 syscall，`step reasoning` 运行到下一个推理步骤：
 
 ```
-(rnix-gdb) step syscall
-[step] Open(path="/dev/fs/./main.go") → FD(4)    1ms
-(rnix-gdb) step reason
-[step] Reasoning step 5/10 complete (tokens: 342)
+gdb> step reasoning
+[gdb] stepping reasoning
+
+[gdb] step reasoning (step #5)
 ```
 
 ### 状态检视
 
-检视智能体运行时状态的任何方面：
+`info` 显示 PID、状态、意图、Skill 和 token。`inspect context` 显示上下文的组成：
 
 ```
-(rnix-gdb) inspect context
-SystemPrompt: "You are a code analyst..."  (1,245 tokens)
-Messages: 8 entries (user: 3, assistant: 3, tool: 2)
-Total tokens: 4,567 / budget: 8,192
-
-(rnix-gdb) inspect fds
-FD  Path                  Flags
-3   /dev/llm/claude       O_RDWR
-4   /dev/fs/./src/main.go O_RDWR
-
-(rnix-gdb) inspect skills
-Skills: [code-analysis, security-scan]
-AllowedDevices: [/dev/fs, /dev/shell, /dev/llm/claude]
+gdb> inspect context
+[gdb] Context for PID 1 (CtxID: 1):
+  System Prompt: 4357 chars (~1245 tokens)
+  Messages: 8 total
+    system:    0  (~0 tokens)
+    user:      3  (~310 tokens)
+    assistant: 3  (~670 tokens)
+    tool:      2  (~1452 tokens)
+  Total estimated tokens: ~3677
+  Last Message: [tool] package main ...
 ```
+
+打开的文件描述符和允许的设备可在仪表盘的 [详情面板](/zh/guide/dashboard#进程详情面板) 查看。
 
 ### 热修改
 
-无需重启智能体即可修改运行时参数：
+无需重启即可修改进程，从下一个推理步骤起生效：
 
-```
-(rnix-gdb) set model opus
-Model changed: sonnet → opus (effective next LLM call)
+| 命令 | 效果 |
+|------|------|
+| `set model <name>` | 改用同一提供商的另一个模型 |
+| `set context append <text>` | 向对话追加一条用户消息 |
+| `set skills add <name>` | 把某个 Skill 的说明加入对话 |
+| `set env KEY=VALUE` | 在系统提示词的环境一节加入变量 |
 
-(rnix-gdb) set context.system_prompt "Updated instructions..."
-System prompt updated (effective next reasoning step)
-
-(rnix-gdb) set budget 10000
-Budget changed: 8192 → 10000
-```
-
-可修改的参数包括：model、系统提示词、上下文消息、Skill 引用、环境变量、token 预算。修改在下一个推理步骤生效。
+`record start` 和 `record stop` 可在 gdb 中控制 [录制](/zh/guide/time-travel)。
 
 ---
 
 ## 脚本运行器可观测性
 
-当智能体执行 AgentShell 脚本（`.ash` 文件）时，Rnix 会将结构化事件写入 `events.jsonl`，提供对脚本执行流程的完整可见性。
+`rnix run` 执行 [AgentShell](/zh/guide/agentshell) 脚本时，Rnix 会为每条语句向 `events.jsonl` 写入事件，因此可以逐行跟踪脚本。
 
 ### 事件文件
 
 脚本事件以 NDJSON（按行分隔的 JSON）格式写入：
 
 ```
-.rnix/data/steps/<process-uuid>/events.jsonl
+~/.local/share/rnix/projects/<project-id>/steps/<process-uuid>/events.jsonl
 ```
 
-每行是一个自包含的 JSON 对象，写入后立即刷新以支持实时可用。
+在项目之外运行的脚本使用 `global/`，而不是 `projects/<project-id>/`。
+
+每行是一个完整的 JSON 对象，事件发生时立即写入。
 
 ### 事件类型
 
@@ -181,7 +175,9 @@ Budget changed: 8192 → 10000
 | `ScriptStmtEnd` | 每个语句退出处 | 标记完成状态（成功/错误/停止） |
 | `ScriptSpawn` | `spawn` 执行前 | 捕获智能体生成意图 |
 | `ScriptWhileIter` | 每次 while 循环迭代 | 追踪迭代次数（从 1 开始） |
-| `ScriptCondition` | `if`/`while` 条件求值后 | 记录条件结果（true/false）和操作数值 |
+| `ScriptCondition` | `if`/`while` 条件求值后 | 记录条件、左侧的值和结果（true/false） |
+| `ScriptStmtPaused` | 已暂停的脚本停在某条语句之前 | 标记脚本等待的位置 |
+| `ScriptStmtResumed` | 脚本继续运行时 | 标记暂停结束 |
 
 ### 事件结构
 
@@ -195,9 +191,7 @@ Budget changed: 8192 → 10000
     "iteration": 1,
     "condition": "$N != 5"
   },
-  "dur_ms": 0,
-  "trace_id": "",
-  "span_id": ""
+  "dur_ms": 0
 }
 ```
 
@@ -205,7 +199,7 @@ Budget changed: 8192 → 10000
 |------|------|
 | `ts_ms` | 从进程启动算起的毫秒数 |
 | `pid` | 进程 ID |
-| `syscall` | 事件类型（5 种 Script* 类型之一） |
+| `syscall` | 事件类型（上述 Script* 类型之一） |
 | `args` | 事件特定的元数据 — 始终包含 `line`（基于 1 的源代码行号） |
 | `dur_ms` | 脚本事件始终为 `0` |
 
@@ -221,15 +215,16 @@ L47 ↳ spawn "build hello" → $r      (智能体生成)
 L47 ✓ spawn                         (语句完成)
 ```
 
-事件每约 500ms 通过 IPC 获取并使用每 UUID 水位线进行去重。三个或更多连续的同类型事件会被折叠为可展开的分组，保持时间线的可读性。
+三个或更多连续的同类语句事件会折叠成一组，保持时间线的可读性。
 
 ### 查看事件
 
 可通过以下方式消费事件：
 
-1. **仪表盘** — Timeline 面板的实时格式化显示与聚合
-2. **IPC** — `list_events` 方法返回指定进程的所有事件（按 PID 或 UUID）
-3. **直接文件访问** — 从 `.rnix/data/steps/<uuid>/` 读取 `events.jsonl`
+1. **仪表盘** — 时间线面板，运行中或结束后都可查看
+2. **strace** — `rnix strace <pid>`
+3. **IPC** — `list_events` 方法返回指定进程的事件（按 PID 或 UUID）
+4. **直接文件访问** — 读取 `events.jsonl`。已结束进程的文件可能已压缩为 `events.jsonl.zst`
 
 ---
 

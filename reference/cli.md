@@ -15,7 +15,20 @@
 
 **Output Mode Priority:** `--json` > `--quiet` > `--verbose` > default
 
-These flags are registered via `PersistentFlags` and apply to all subcommands.
+These flags are accepted by all subcommands. `rnix daemon`, `rnix config show` and `rnix heartbeat status` always print text, even with `--json`. With `--quiet`, `rnix -i` prints nothing; check its exit code.
+
+`rnix --version` prints the version, and `rnix completion <bash|zsh|fish|powershell>` prints a shell completion script.
+
+**Exit codes of the `rnix` command:**
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success |
+| `1` | The command failed. `rnix -i` also returns `1` when the process was suspended |
+| `2` | Wrong arguments, an unknown flag or command, or an error before the work could start |
+| `130` | A second `Ctrl+C` ended the command, or a script was interrupted |
+
+[`wait`](#rnix-wait), `compose` and [`doctor`](#rnix-doctor) have further codes, listed in their sections.
 
 ### 4.2 rnix -i \<intent\> — Root Command
 
@@ -23,33 +36,38 @@ These flags are registered via `PersistentFlags` and apply to all subcommands.
 Usage: rnix -i <intent> [flags]
 ```
 
-The intent is passed via the `-i`/`--intent` flag, **not** as a positional argument — the root command rejects positional arguments. Without `-i`, `rnix` prints help.
+The daemon is started automatically if it is not running. The intent is passed via the `-i`/`--intent` flag, **not** as a positional argument — the root command rejects positional arguments. Without `-i`, `rnix` prints help.
 
 **Private Flags:**
 
 | Flag | Short | Type | Default | Description |
 |------|--------|------|--------|------|
 | `--intent` | `-i` | `string` | `""` | Intent string to spawn an agent |
-| `--max-steps` | — | `int` | `0` | Maximum reasoning steps (`0` = default 10) |
+| `--max-steps` | — | `int` | `0` | Maximum reasoning steps (`0` = no limit) |
 | `--agent` | — | `string` | `""` | Agent definition name |
+| `--tools` | — | `string` | — | Comma-separated names of the only tools the agent may use, e.g. `Read,Grep`. CLI providers ignore it |
 | `--dashboard` | — | `bool` | `false` | Open dashboard after spawning the agent |
-| `--parent` | — | `uint` | `0` | Attach the spawned process under this parent PID (defaults to `$RNIX_PARENT_PID` when set). _Added in 0.11.0._ |
+| `--parent` | — | `uint` | `0` | Attach the spawned process under this parent PID (defaults to `$RNIX_PARENT_PID` when set). |
 
-The global `--model`/`--provider`/`--reasoning-effort` flags (see §4.1) also apply to the root command.
+The global `--model`/`--provider`/`--reasoning-effort` flags (see section 4.1) also apply to the root command.
 
 **`--parent` / `RNIX_PARENT_PID` — Attach an externally spawned process to the tree.** By default a process spawned from outside a running Rnix process becomes a root of the process tree. Passing `--parent <pid>` (or exporting `RNIX_PARENT_PID=<pid>` for tools that shell out to `rnix`) attaches it under the given parent PID instead, so the Dashboard shows accurate parent/child relationships and spawn-depth limits still apply. The flag takes precedence over the environment variable.
 
 **Default Output Example:**
 
 ```
-[kernel] spawning PID 1 (claude/sonnet)...
-[agent/1] reasoning step 1...
-[agent/1] reasoning step 2...
+[kernel] spawning PID 1 (uuid: …0a1b2c, deepseek/deepseek-flash)...
+[agent/1] step 1: /dev/fs → # Rnix  An operating system for AI agents...
+[agent/1] step 2: Analysis result content...
 ══ Result ══════════════════════════════════════════════════════════════════════
   Analysis result content...
 ════════════════════════════════════════════════════════════════════════════════
-[kernel] PID 1 exited(0) | claude/sonnet | tokens: 1234 | elapsed: 6.2s
+[kernel] PID 1 exited(0) | deepseek/deepseek-flash | tokens: 1234 | elapsed: 6.2s
 ```
+
+Each completed step prints one line. `--verbose` also announces every step as it starts (`reasoning step 1...`). Results longer than 20 lines are shortened on screen; use `--json` for the full text.
+
+`Ctrl+C` sends SIGTERM to the process and waits for it to end. A second `Ctrl+C` leaves at once with exit code `130`.
 
 **Examples:**
 
@@ -57,6 +75,7 @@ The global `--model`/`--provider`/`--reasoning-effort` flags (see §4.1) also ap
 rnix -i "analyze ./README.md"
 rnix -i "refactor error handling in main.go"
 rnix -i "analyze project structure" --json
+rnix -i "review the README" --tools Read,Grep
 ```
 
 **JSON Success Response:**
@@ -68,16 +87,24 @@ rnix -i "analyze project structure" --json
 **JSON Error Response:**
 
 ```json
-{"ok": false, "error": {"code": "TIMEOUT", "message": "...", "syscall": "Write", "device": "/dev/llm"}}
+{"ok": false, "error": {"code": "ERROR", "message": "...", "device": "/dev/llm"}}
 ```
 
-### 4.3 rnix daemon — Daemon Management
+If the process was suspended, the code is `SUSPENDED` and the `pid` and `uuid` are included, so you can continue with `rnix resume <uuid>`:
+
+```json
+{"ok": false, "error": {"code": "SUSPENDED", "message": "...", "device": "/dev/llm", "pid": 1, "uuid": "..."}}
+```
+
+With `--json`, one JSON object per completed step is printed first, one per line. The response above is always the last line.
+
+### rnix daemon — Daemon Management {#rnix-daemon}
 
 ```
 Usage: rnix daemon [command]
 Subcommands:
   start     Start the daemon if it is not already running
-  status    Show daemon status (running state, version, socket path, process count)
+  status    Show daemon status (running state, version, socket path, process count, providers)
   stop      Stop the running daemon
 ```
 
@@ -85,39 +112,26 @@ Subcommands:
 
 ```
 status:  running
-version: 0.1.0
+version: 0.20.0
+commit:  cd9c568
+built:   2026-12-26T07:23:57Z
 socket:  /run/user/1000/rnix/rnix.sock
 procs:   1 active / 3 total
 ```
 
-**`rnix daemon start` Output Example:**
+Below that, the `providers:` list shows the health and driver of each LLM provider. When the daemon is not running, only `status: stopped` and the socket path are printed.
 
-```
-daemon started
-status:  running
-...
-```
+**`rnix daemon start`** prints `daemon started`, or `daemon is already running`, followed by the status.
 
-When the daemon is already running, `start` prints `daemon is already running` and reports its current status.
+**`rnix daemon stop`** prints `daemon stopped`, or `daemon is not running`. Running processes are suspended and saved first, which can take up to a minute; they continue when the daemon starts again.
 
-**`rnix daemon stop` Output Example:**
-
-```
-daemon stopped
-```
-
-When the daemon is not running:
-
-```
-daemon is not running
-```
-```
+The daemon exits by itself after 60 seconds without connections, unfinished processes (running or suspended) or scheduled jobs.
 
 ### 4.3 rnix ps — Process List
 
 ```
 Usage: rnix ps [flags]
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 **Flags:**
@@ -125,39 +139,40 @@ Arguments: None (cobra.NoArgs)
 | Flag | Description |
 |------|-------------|
 | `-a`, `--all` | Show all processes including completed/dead (active + historical) |
-| `-v`, `--verbose` | Show extra columns (PPID, Intent) |
+| `-v`, `--verbose` | Show extra columns (PPID, exit reason, intent) |
 | `-q`, `--quiet` | Print one PID per line |
-| `-j`, `--json` | Output structured JSON |
+| `--json` | Output structured JSON |
 | `--uuid` | Show UUID column (auto-enabled with `-a`) |
 
 **Default Mode — Table Format:**
 
 ```
-  PID   STATE     SKILL              TOKENS   ELAPSED
-─────   ─────────   ───────────────   ────────   ────────
-    1   running   code-analysis        456      3.2s
-    2   zombie    —                    123      1.1s
+  PID   STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   running     code-analysis              1,456   1s/4                3.2s
 
-1 active, 1 zombie, 2 total
+1 active, 1 total
 ```
+
+- **TOKENS** shows `used/limit` when the process has a token budget. A **COST** column appears when any process has a cost limit.
+- **ACTIVE** shows the time since the last sign of activity and the number of tool calls so far (`1s/4`). Suspended processes show `— (susp)`.
+- Narrow terminals (under 80 columns) hide some columns; wide ones (120 or more) also show the intent.
 
 **--all — Include Historical Processes:**
 
-```bash
+```
 $ rnix ps -a
-  PID   UUID                                  STATE      SKILL              TOKENS   ELAPSED
-─────   ────────────────────────────────────   ────────   ───────────────   ────────   ────────
-    1   019746a0-1234-7000-8000-000000000001   running    code-analysis        456      3.2s
-    2   019746a0-1234-7000-8000-000000000002   dead       security-scan       1200      8.5s
+  PID   UUID      STATE       SKILL                     TOKENS   ACTIVE           ELAPSED
+─────   ───────   ─────────   ───────────────   ──────────────   ─────────────   ────────
+    1   …0a1b2c   running     code-analysis              1,456   1s/4                3.2s
+    2   …0d3e4f   dead        —                        12,300   —                   8.5s
 
 1 active, 1 dead, 2 total
 ```
 
-The UUID column is automatically shown when `-a` is used, since UUIDs are essential for identifying historical processes (e.g., for `rnix resume`).
+The UUID column shows the last 6 characters. Use `--json` to get the full UUID, for example for `rnix resume`. `rnix ps` does not start the daemon. While it is stopped, `-a` reads the history from disk.
 
-**--verbose — With Extra Fields:**
-
-Includes PPID and Intent columns.
+**--verbose — With Extra Fields:** adds the PPID, EXIT (exit reason) and INTENT columns.
 
 **--quiet — One PID Per Line:**
 
@@ -175,6 +190,7 @@ Includes PPID and Intent columns.
     "processes": [
       {
         "pid": 1,
+        "uuid": "019746a0-1234-7000-8000-0000000a1b2c",
         "ppid": 0,
         "state": "running",
         "intent": "Analyze code",
@@ -201,6 +217,8 @@ Arguments: <pid> — Process ID (decimal number, exactly 1 argument)
 Signal: Always sends SIGTERM(1)
 ```
 
+The process's child processes are stopped too. A suspended process can also be killed.
+
 **Success Output:**
 
 ```
@@ -208,8 +226,6 @@ Signal: Always sends SIGTERM(1)
 ```
 
 ### rnix wait \<pid\> — Block Until Process Exit {#rnix-wait}
-
-_Added in 0.11.0._
 
 Block until the target process reaches a terminal state (`Zombie` / `Dead`), then propagate its exit code as this command's own exit code. This enables spawn-then-poll orchestration over the shell channel without parsing `rnix ps` output. Already-finished processes (including reaped ones found in history) return immediately.
 
@@ -225,7 +241,7 @@ Arguments: <pid> — Process ID (a positive integer, exactly 1 argument)
 
 **Exit codes:** the target's exit code (terminal state) / `124` (timeout) / `1` (bad arguments, NOT_FOUND, or daemon down).
 
-Unlike most commands, `wait` does **not** auto-start the daemon: a freshly started daemon has no process to wait for, so a daemon-down state is a hard failure. A suspended process does not complete a wait (Unix `wait(2)` semantics: the wait blocks across suspend/resume); use `--timeout` to bound that case.
+`wait` does **not** auto-start the daemon: a freshly started daemon has no process to wait for, so a daemon-down state is a hard failure. A suspended process does not complete a wait (Unix `wait(2)` semantics: the wait blocks across suspend/resume); use `--timeout` to bound that case.
 
 **Success Output:**
 
@@ -254,25 +270,26 @@ Usage: rnix strace <pid>
 Arguments: <pid> — Process ID (exactly 1 argument)
 ```
 
+For a process that has already finished, the recorded events are printed instead.
+
 **Three Output Modes:**
 
 **Default Mode — Formatted Trace Lines:**
 
 ```
-[strace] attached to PID 1 (state: running)
-[  0.013s] Open(flags=2, path="/dev/llm/claude") → 3    1ms
-[  0.014s] Write(fd=3, size=1234) → <nil>    5.20s  ← LLM call
-[  5.214s] Read(fd=3, length=65536) → 892B      2ms
-[  5.216s] Open(flags=2, path="/dev/fs/./src/main.go") → 4    1ms
-[  5.217s] Write(fd=4, size=56) → <nil>    0µs
-[  5.217s] Read(fd=4, length=1048576) → 2048    1ms
+[strace] attached to PID 1
+[  0.013s] Open(flags=2, path="/dev/llm/deepseek") → 3    1ms  ← LLM call
+[  5.214s] Write(fd=3, model="deepseek-flash", reasoning_effort="", size=1234) → <nil>    5.20s  ← slow op
+[  5.216s] Read(fd=3, length=1048576) → 892    2ms
+[  5.217s] Open(flags=0, path="/dev/fs/README.md") → 4    0µs
+[  5.218s] Read(fd=4, length=1048576) → 2048    1ms
 [  5.218s] Close(fd=4) → <nil>    0µs
 [strace] detached from PID 1 (process exited)
 ```
 
 **Annotation Markers:**
 
-- `← LLM call` — operations involving `/dev/llm/` devices
+- `← LLM call` — operations whose arguments name a `/dev/llm/` device
 - `← slow op` — operations taking more than 1 second
 
 **--verbose — Full Parameters and Results**
@@ -280,7 +297,7 @@ Arguments: <pid> — Process ID (exactly 1 argument)
 **--json — Per-line JSON (SyscallEventWire Structure):**
 
 ```json
-{"timestamp_ms": 13, "pid": 1, "syscall": "Open", "args": {"flags": 2, "path": "/dev/llm/claude"}, "result": 3, "duration_ms": 1.0}
+{"timestamp_ms": 13, "pid": 1, "syscall": "Open", "args": {"flags": 2, "path": "/dev/llm/deepseek"}, "result": 3, "duration_ms": 1.0}
 ```
 
 **--raw — Raw LLM Request/Response Capture:**
@@ -308,26 +325,22 @@ Usage: rnix version
 **Default Output:**
 
 ```
-rnix v0.15.0
+rnix v0.20.0
 commit:  cd9c568
-built:   2026-03-15T07:23:57Z
+built:   2026-12-26T07:23:57Z
 ```
 
-**Dev Build (no ldflags):**
-
-```
-rnix v0.15.0-dev
-```
+`dirty` is true, and the commit ends in `+dirty`, when the binary was built from modified sources. A build without version information reports `v0.0.0`.
 
 **JSON Output:**
 
 ```json
-{"ok": true, "data": {"version": "0.15.0", "git_commit": "cd9c568", "build_date": "2026-03-15T07:23:57Z"}}
+{"ok": true, "data": {"version": "0.20.0", "git_commit": "cd9c568", "build_date": "2026-12-26T07:23:57Z", "dirty": false}}
 ```
 
 ### 4.7 JSON Response Format
 
-All commands supporting `--json` use a unified `JSONResponse` wrapper:
+Commands with `--json` output use this `JSONResponse` wrapper. Exceptions: `doctor`, `intent status`, `intent list` and `apply --update` print their data without it, and streaming commands such as `strace` and `log` print one JSON object per line.
 
 ```go
 type JSONResponse struct {
@@ -339,7 +352,7 @@ type JSONResponse struct {
 
 **On Success:** `ok=true`, `data` contains command-specific data
 
-**On Failure:** `ok=false`, `error` contains structured error information:
+**On Failure:** `ok=false`, `error` contains `message` and, depending on the command, some of these fields:
 
 ```go
 type jsonErrorData struct {
@@ -347,6 +360,8 @@ type jsonErrorData struct {
     Message string `json:"message"`
     Syscall string `json:"syscall,omitempty"`
     Device  string `json:"device,omitempty"`
+    PID     uint64 `json:"pid,omitempty"`  // suspended process
+    UUID    string `json:"uuid,omitempty"` // suspended process
 }
 ```
 
@@ -361,12 +376,12 @@ Arguments: None
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--with-mcp-examples` | `bool` | `false` | Generate an `mcp.yaml` containing a Playwright MCP example server |
+| `--with-mcp-examples` | `bool` | `false` | Generate `~/.config/rnix/mcp.yaml` containing a Playwright MCP example server |
 
 **Behavior:**
 
-1. **Global init** — Creates `~/.config/rnix/` with subdirectories `agents/`, `skills/`, extracts embedded agents and skills, generates default `providers.yaml` and `config.yaml`
-2. **Project init** — Creates `.rnix/` in the current working directory with subdirectories `agents/`, `skills/`, `data/`, and a stub `config.yaml`
+1. **Global init** — Creates `~/.config/rnix/` with subdirectories `agents/`, `skills/`, extracts embedded agents and skills, generates default `providers.yaml`, `config.yaml` and `init.yaml`
+2. **Project init** — Creates `.rnix/` in the current working directory with subdirectories `agents/`, `skills/`, `data/`, `state/`, and a stub `config.yaml`
 
 If the directories already exist, the corresponding step is skipped with a message.
 
@@ -384,7 +399,7 @@ Interactive TUI showing process tree, status, and resource consumption in real-t
 
 ```
 Usage: rnix top
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 **Display:** Full-screen alternate-screen TUI with a summary bar (active count, total tokens, uptime) and a process table showing PID, PPID, STATE, AGENT, TOKENS, and ELAPSED columns. Processes are displayed as a tree hierarchy based on parent-child relationships.
@@ -396,11 +411,10 @@ Arguments: None (cobra.NoArgs)
 | `q` / `Ctrl+C` | Quit |
 | `j` / `Down` | Move cursor down |
 | `k` / `Up` | Move cursor up |
-| `Enter` | Show process detail panel |
+| `Enter` | Open the selected process in the dashboard |
 | `K` | Kill selected process (SIGTERM) |
-| `Esc` | Back to list view (from detail) |
 
-**Refresh Rate:** 500ms polling interval.
+**Refresh Rate:** 500ms polling interval. The daemon must be running.
 
 ### 4.10 rnix log \<pid\> — Reasoning Log Viewer
 
@@ -424,7 +438,7 @@ $ rnix log 5
 [rnix log] attached to PID 5
 
 [  0.123] [think]  Analyzing the project structure...
-[  1.456] [tool]   /dev/fs/./src/main.go → reading file
+[  1.456] [tool]   /dev/fs → # Rnix
 [  3.789] [output] The project has 3 modules...
 ```
 
@@ -445,56 +459,77 @@ Arguments: <pid> — Process ID (exactly 1 argument)
 |---------|-------------|
 | `break syscall <name>` | Break on a specific syscall |
 | `break reasoning` | Break before each reasoning step |
-| `break quality --pattern <pat>` | Break when LLM output matches pattern |
+| `break quality --pattern <pat>` | Break when LLM output matches a regular expression |
+| `break quality --eval <text>` | Break when LLM output does not contain the text |
 | `break budget <tokens>` | Break when token usage reaches threshold |
 | `delete <bp_id>` | Delete breakpoint by ID |
-| `info breakpoints` | List all breakpoints |
+| `info breakpoints` | List all breakpoints (`info` alone shows the process) |
 | `continue` / `c` | Resume execution after breakpoint |
-| `step [syscall\|reasoning]` | Execute next step |
+| `step [syscall\|reasoning]` | Run to the next syscall (default) or reasoning step |
 | `inspect context` | Show context info with token estimates |
 | `set model <name>` | Override LLM model |
 | `set context append <text>` | Append text to context |
 | `set skills add <name>` | Add a skill to the agent |
+| `set env KEY=VALUE` | Set an environment variable for the process |
 | `record start` / `record stop` | Start/stop recording within session |
 | `detach` / `quit` / `q` | Disconnect from debug session |
+| `help` / `h` | Show the command list |
 
 **Example:**
 
 ```
 $ rnix gdb 1
+[gdb] attaching to PID 1...
 [gdb] attached to PID 1 (state=running, intent="Analyze code")
+[gdb] tokens used: 456
+[gdb] type 'help' for commands, 'detach' to disconnect
+
 gdb> break syscall Write
-[gdb] breakpoint 1 set: syscall Write
+[gdb] breakpoint 1 set
+gdb>
+[gdb] breakpoint hit: syscall breakpoint hit: Write
+[gdb] breakpoint ID: 1
 gdb> continue
+[gdb] resumed
+gdb> detach
+
+[gdb] detached from PID 1
 ```
 
 ### 4.12 rnix dashboard — Visual Debugging Dashboard
 
-Interactive TUI dashboard showing agent tree, timeline, and heatmap in a multi-pane layout.
+Interactive TUI dashboard showing agent tree, timeline, and more in a multi-pane layout.
 
 ```
-Usage: rnix dashboard
-Arguments: None (cobra.NoArgs)
+Usage: rnix dashboard [flags]
+Arguments: None
 ```
 
-**Panes:**
+| Flag | Type | Description |
+|------|------|-------------|
+| `--pid <pid>` | `uint` | Select this process at startup |
+| `--load <path\|record-id>` | `string` | Open a recording for offline replay |
+| `--follow` | `bool` | Always select the most active process (toggle with `A`); cannot be combined with `--load` or `--pid` |
 
-- **Tree pane** — Process tree with status and token usage
-- **Timeline pane** — Scrollable event timeline with categorized syscall events (LLM, Tool, IPC, VFS, Error)
-- **Heatmap pane** — Context budget visualization with segment classification (system, skill, tool, user, assistant, leaked)
+**Panes** (switch with the number keys):
 
-**Navigation:** Use tab to switch panes, arrow keys to scroll within panes, `p` to pause/resume the selected process tree, `q` to quit.
+- `1` **Tree** — process tree with status and token usage
+- `2` **Timeline** — events and reasoning steps of the selected process
+- `3` **Heatmap** — how the context budget is used
+- `4` **Detail** · `5` **Intent** · `6` **Security** · `7` **Trace** · `8` **Eval**
+
+**Main keys:** `Tab` cycles the pane focus, `z` expands the current pane, `p` pauses the selected process tree, `r` resumes a process, `f` forks an ended process (Tree pane), `L` opens the step inspector, `?` lists all keys and `q` quits. See [Dashboard](/guide/dashboard).
 
 ### 4.13 rnix record — Execution Recording
 
-Record execution events (syscalls, LLM responses, context changes, state transitions) for offline analysis and time-travel debugging.
+Record execution events (syscalls, LLM responses, context changes, state transitions) for offline analysis and time-travel debugging. `start` and `stop` need a running daemon; `list` does not.
 
 ```
 Usage: rnix record <start|stop|list> [pid]
 Subcommands:
   start <pid>   Start recording events for the given process
   stop <pid>    Stop recording and persist to disk
-  list          List all recorded sessions
+  list          List all recorded sessions, and processes with recorded steps
 ```
 
 **Examples:**
@@ -511,13 +546,13 @@ RECORD-ID            PID    STATUS       EVENTS   START                INTENT
 1-1709856000         1      completed    42       2026-03-15 10:00:00  Analyze code
 ```
 
-### 4.14 rnix replay \<record-id\> — Replay Recorded Trace
+### 4.14 rnix replay \<record-id|uuid\> — Replay Recorded Trace
 
-Load a recorded execution trace and enter an interactive replay session. Reads local recording files and does not require a running daemon.
+Load a recorded execution trace and enter an interactive replay session. Reads local files and does not require a running daemon. Instead of a record ID you can pass a process UUID, or a unique prefix of one, to walk through the reasoning steps that Rnix records for every process.
 
 ```
-Usage: rnix replay <record-id>
-Arguments: <record-id> — Recording identifier (exactly 1 argument)
+Usage: rnix replay <record-id|uuid>
+Arguments: <record-id|uuid> — Recording identifier or process UUID (exactly 1 argument)
 ```
 
 **Interactive Commands:**
@@ -528,8 +563,8 @@ Arguments: <record-id> — Recording identifier (exactly 1 argument)
 | `prev` / `p` | Backward one event |
 | `goto <seq_num>` | Jump to event by sequence number |
 | `list` / `l` | Show events around current position |
-| `diff <seq1> <seq2>` | Compare context at two time points |
-| `fork` | Fork from current position for re-execution |
+| `diff <seq1> <seq2>` | Compare context at two time points (recordings only) |
+| `fork` | Fork from the current position: `append`, `show`, `continue`, `cancel`. `continue` needs a running daemon |
 | `info` / `i` | Show recording summary |
 | `quit` / `q` | Exit replay |
 
@@ -539,12 +574,15 @@ Arguments: <record-id> — Recording identifier (exactly 1 argument)
 $ rnix replay 42-1709856000
 [replay] Loading record 42-1709856000...
 [replay] PID: 42 | Intent: "Analyze code" | Events: 15 | Status: completed
+[replay] Duration: 12s
+[replay] Type 'help' for commands, 'quit' to exit
+
 replay> next
 ```
 
 ### 4.15 rnix trace — Distributed Trace Viewer
 
-View distributed trace data from completed Compose orchestrations. Trace data is read from local `.rnix/traces/` directory (no daemon required).
+View distributed trace data. Every top-level process creates a trace that its child processes share; a compose run shares one trace. Traces are read from the data directory (`~/.local/share/rnix/traces/` by default), so no daemon is required.
 
 ```
 Usage: rnix trace [trace-id]
@@ -566,11 +604,17 @@ Arguments: <trace-id> — Trace identifier (exactly 1 argument)
 
 ```
 $ rnix trace
-TRACE-ID             SPANS  DURATION  STATUS
-abcdef1234567890     5      12.3s     completed
+TRACE ID                            SPANS    DURATION  ROOT
+──────────────────────────────────────────────────────────────────────
+0f3a9c1e5b7d42688a1c3e5f7092b4d6        2      12.30s  analyzer
 
-$ rnix trace abcdef1234567890 --verbose
-$ rnix trace blame abcdef1234567890
+$ rnix trace 0f3a9c1e5b7d42688a1c3e5f7092b4d6
+Trace: 0f3a9c1e5b7d42688a1c3e5f7092b4d6  |  2 spans  |  12.30s  |  4600 tokens
+
+┌─ analyzer (PID 3)                      12.30s  3400 tok  ok
+└─ writer (PID 4)                         5.10s  1200 tok  ok
+
+$ rnix trace blame 0f3a9c1e5b7d42688a1c3e5f7092b4d6
 ```
 
 ### 4.16 rnix ctx-profile \<pid\> — Context Usage Analyzer
@@ -611,44 +655,50 @@ $ rnix ctx-growth 1 --json
 
 ### 4.18 rnix compose — Multi-Agent Orchestration
 
-Manage multi-agent workflows defined in `compose.yaml`.
+Manage multi-agent workflows defined in `.rnix/compose.yaml`. See [Compose](/guide/compose).
+
+All three subcommands take `-f`, `--file` (default `.rnix/compose.yaml`).
 
 **Subcommand: `rnix compose up`**
 
-Parse `compose.yaml`, resolve dependencies, and spawn all agents in DAG order.
+Parse the compose file, resolve dependencies, and spawn all agents in DAG order. Waits until every node has ended.
 
-```
-Usage: rnix compose up
-```
-
-| Flag | Short | Type | Default | Description |
-|------|-------|------|---------|-------------|
-| `--file` | `-f` | `string` | `compose.yaml` | Compose file path |
+Exit codes: `0` all nodes succeeded, `1` a node failed, `2` the file is invalid or the run could not start.
 
 **Subcommand: `rnix compose down`**
 
-Stop all running agents from the compose orchestration and release resources.
+Stop the running or suspended agents that were started from this compose file. Other processes are not touched.
+
+**Subcommand: `rnix compose resume`**
+
+Resume one failed or suspended node, then run the nodes that depend on it. The other nodes are not run again.
 
 ```
-Usage: rnix compose down
+Usage: rnix compose resume --node <name> [flags]
 ```
 
-| Flag | Short | Type | Default | Description |
-|------|-------|------|---------|-------------|
-| `--file` | `-f` | `string` | `compose.yaml` | Compose file path |
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--node` | `string` | — | Compose node to resume (required) |
+| `--fork` | `bool` | `false` | Continue as a new process with a new UUID |
+| `--from-step` | `int` | `0` | Continue from this step (`0` = last step) |
+| `--dry-run` | `bool` | `false` | Show the plan without running anything |
+| `--wait-timeout` | `duration` | `0` | Stop waiting for the resumed node after this time (`0` = no limit) |
 
 **Examples:**
 
 ```
 $ rnix compose up
 $ rnix compose up -f my-workflow.yaml
+$ rnix compose resume --node writer
+$ rnix compose resume --node writer --dry-run
 $ rnix compose down
 $ rnix compose down -f my-workflow.yaml --json
 ```
 
 ### 4.19 rnix suspend \<pid\> — Suspend Agent Process
 
-Suspend a running agent process by sending SIGPAUSE. The reasoning loop pauses at the start of the next step and blocks until SIGRESUME is received. The process remains in `StateRunning` while paused — this is distinct from checkpoint-based suspension.
+Suspend a running agent process. The current step is stopped, the progress is saved to disk, and the process enters the `Suspended` state. It stays there, even across daemon restarts, until you resume or kill it.
 
 ```
 Usage: rnix suspend <pid>
@@ -658,14 +708,14 @@ Arguments: <pid> — Process ID (exactly 1 argument)
 **Success Output:**
 
 ```
-[kernel] PID 1: signal sent (SIGPAUSE)
+Process 1 suspended (checkpoint at step 3)
 ```
 
-**Note:** To pause/resume an entire process tree (including descendants), use the dashboard `p` key which calls `SignalTree`.
+To pause an entire process tree, press `p` in the dashboard.
 
 ### 4.20 rnix resume \<pid|uuid\> — Resume Process
 
-Resume a process from a checkpoint (`Suspended`) **or** from history (`Dead` / `Zombie` / `context_full` / circuit-broken). This is checkpoint/history-based resume — it is *not* the same as unpausing a SIGPAUSE-paused process; for that use SIGRESUME (via dashboard `p` key or `rnix kill <pid>` with signal 5).
+Continue a suspended process, or one that has ended (`Zombie` / `Dead`), from its saved conversation. The process gets a new PID. A running process cannot be resumed. The command needs a running daemon and returns at once; use [`rnix wait`](#rnix-wait) or `rnix log` to follow the process.
 
 ```
 Usage: rnix resume [--fork] [--from-step N] [--new-input <text>] <pid|uuid>
@@ -675,27 +725,40 @@ Arguments: <pid|uuid> — Process ID or UUID (exactly 1 argument)
 | Flag | Description |
 |------|-------------|
 | `--fork` | Resume into a **new** UUID instead of inheriting the original. The forked process records an `origin_uuid` lineage link, so the original UUID stays independently resumable (Git-style exploration). |
-| `--from-step N` | Truncate history replay at step `N` before resuming (a *truncated fork*). Requires the history path and conflicts with checkpoints — returns `ErrInvalid` if both apply. `0` = no truncation. |
-| `--new-input <text>` | Append this text as a new user turn after the historical context is restored, before reasoning continues — steer the resumed process with fresh input while keeping its full prior context. _Added in 0.11.0._ |
+| `--from-step N` | Continue from step `N` instead of the last one. Use it with `--fork`: without it, a process that has a checkpoint can only continue from the checkpoint's step. `0` = last step. |
+| `--new-input <text>` | Append this text as a new user turn after the historical context is restored, before reasoning continues — steer the resumed process with fresh input while keeping its full prior context. |
 
-Accepts both a PID (for a running daemon process) and a UUID (for resuming from persisted checkpoints or history). See [Process Resume](/guide/process-resume) for the full resume / fork model and the Dashboard Lineage view.
+**Success Output:**
+
+```
+Process resumed: PID 5 (UUID 019746a0-1234-7000-8000-0000000a1b2c), continuing from step 3
+```
+
+A PID works for processes the running daemon knows; the UUID always works. Scripts and supervisors can only be resumed while they are suspended, and without any of these flags. See [Process Resume](/guide/process-resume) for the full resume / fork model and the Dashboard Lineage view.
 
 ### 4.21 rnix heartbeat — Heartbeat Monitor
 
-Heartbeat monitor management. The monitor tracks liveness of running processes by checking heartbeat timestamps. Paused processes (SIGPAUSE active) are explicitly skipped — they intentionally stop sending heartbeats while the reasoning loop is blocked.
+The heartbeat monitor checks whether running processes still show signs of activity. It only reports stalled processes and never stops them. Suspended processes are skipped.
 
 **Subcommand: `rnix heartbeat status`**
 
-Show heartbeat monitor status for all active processes.
+Show the monitor status and the processes that are currently stalled.
 
 ```
 Usage: rnix heartbeat status
-Arguments: None (cobra.NoArgs)
+Arguments: None
+```
+
+```
+Heartbeat Monitor: running
+Check Interval: 30s
+Total Stalled Detected: 0
+No stalled processes.
 ```
 
 ### 4.22 rnix apply \<intent\> — Declarative Intent Decomposition
 
-Declare a high-level intent. The system decomposes it into a sub-intent tree (Intent Tree), each sub-intent maps to one or more agent processes.
+Declare a high-level intent. The system decomposes it into a sub-intent tree (Intent Tree), each sub-intent maps to one or more agent processes. In a terminal, you are shown the sub-tasks and asked before they run. With `--yes` or `--json`, or without a terminal, they run at once.
 
 ```
 Usage: rnix apply <intent>
@@ -741,12 +804,22 @@ Usage: rnix intent list
 Arguments: None
 ```
 
+**Subcommand: `rnix intent resume <intent-id>`**
+
+Continue an intent whose state is `interrupted`, for example after it was suspended or the daemon stopped. The process that started the intent is resumed; sub-tasks that already finished are not run again.
+
+```
+Usage: rnix intent resume <intent-id>
+Arguments: <intent-id> — Intent identifier (exactly 1 argument)
+```
+
 **Examples:**
 
 ```
 $ rnix intent status
 $ rnix intent status intent-1
 $ rnix intent list --json
+$ rnix intent resume intent-1
 ```
 
 ### 4.24 rnix skill — Skill Package Management
@@ -755,7 +828,7 @@ Install, update, and manage skills from the community registry.
 
 **Subcommand: `rnix skill install <name> [name...]`**
 
-Download and install one or more skills from the community skill registry.
+Download and install one or more skills from the community skill registry. Inside a project they are installed to `.rnix/skills/`, elsewhere to `~/.config/rnix/skills/`. If any skill fails, the exit code is `1`.
 
 ```
 Usage: rnix skill install <name> [name...]
@@ -779,7 +852,7 @@ Arguments: [keyword] — Optional search keyword (0 or 1 argument)
 
 **Subcommand: `rnix skill update [name...]`**
 
-Check for updates and update installed skills from the community registry. Without arguments, updates all installed community skills.
+Check for updates and update installed skills from the community registry. Without arguments, updates all installed community skills. Each skill is updated where it was installed.
 
 ```
 Usage: rnix skill update [name...]
@@ -792,7 +865,7 @@ List all locally available skills, including system built-in skills and communit
 
 ```
 Usage: rnix skill list
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 | Flag | Type | Default | Description |
@@ -805,7 +878,7 @@ Arguments: None (cobra.NoArgs)
 **Examples:**
 
 ```
-$ rnix skill install code-analysis
+$ rnix skill install my-skill
 $ rnix skill search code
 $ rnix skill update
 $ rnix skill list
@@ -813,7 +886,7 @@ $ rnix skill list
 
 ### 4.25 rnix run \<script.ash\> — AgentShell Script Runner
 
-Read and execute an AgentShell script file. Supports shebang (`#!/usr/bin/env rnix run`) for direct execution.
+Read and execute an AgentShell script file. Supports shebang (`#!/usr/bin/env -S rnix run`) for direct execution.
 
 ```
 Usage: rnix run <script.ash> [args...]
@@ -827,13 +900,16 @@ Arguments: <script.ash> — Script file path (minimum 1 argument); additional ar
 | `RNIX_SCRIPT_FILE` | Absolute path to the script file |
 | `RNIX_SCRIPT_DIR` | Directory containing the script |
 | `RNIX_ARGS` | All script arguments joined with spaces |
-| `RNIX_ARG_N` | Individual argument by index (0-based) |
+| `RNIX_ARG_0`, `RNIX_ARG_1`, … | Individual argument by index (0-based) |
+
+`RNIX_ARGS` and `RNIX_ARG_*` are only set when arguments are given. If you interrupt a script with `Ctrl+C`, it is paused, `rnix` exits with `130` and prints the commands to resume or kill it.
 
 **Example:**
 
 ```
 $ rnix run deploy.ash
-$ rnix run deploy.ash --env staging
+$ rnix run deploy.ash staging
+$ rnix run deploy.ash -- --env staging  # arguments that start with "-" go after "--"
 $ ./deploy.ash  # with shebang and chmod +x
 ```
 
@@ -852,21 +928,26 @@ Arguments: None
 |------|------|---------|-------------|
 | `--port` | `int` | `8080` | HTTP listen port |
 
-The server binds to `127.0.0.1` (localhost only). Loads providers from the global `providers.yaml` configuration, runs health checks, and serves until interrupted by SIGINT/SIGTERM with a 5-second graceful shutdown period.
+The server binds to `127.0.0.1` (localhost only). It loads the providers from the global `providers.yaml` and runs until interrupted, with a 5-second graceful shutdown period.
+
+Every request must send `Authorization: Bearer <key>`. The key is the value of `RNIX_SERVE_TOKEN`; if that is not set, a new key is created for each run and printed.
+
+Endpoints: `POST /v1/chat/completions` (sync and SSE streaming) and `GET /v1/models`. The `model` parameter accepts `provider:model`.
 
 **Example:**
 
 ```
 $ rnix serve --port 3000
 Serving 2 providers on http://127.0.0.1:3000
+API key for this run: <key> (set RNIX_SERVE_TOKEN to keep the same key)
 ```
 
-### 4.27 rnix agtest \[file-or-dir\] — Agent Behavior Testing {#rnix-agtest}
+### 4.27 rnix agtest \<file-or-dir\> — Agent Behavior Testing {#rnix-agtest}
 
 Run declarative agent behavior regression tests defined in YAML files.
 
 ```
-Usage: rnix agtest [file-or-dir]
+Usage: rnix agtest <file-or-dir>
 Arguments: <file-or-dir> — Single YAML file or directory containing *.yaml files (exactly 1 argument)
 ```
 
@@ -876,16 +957,18 @@ Arguments: <file-or-dir> — Single YAML file or directory containing *.yaml fil
 |------|------|---------|-------------|
 | `--dry-run` | `bool` | `false` | Parse and validate only, do not execute tests |
 | `--timeout` | `int64` | `60000` | Global timeout per test case in milliseconds |
-| `--tier1` | `bool` | `false` | Enforce the Tier1 discipline (`agtest.ValidateTier1`): non-empty assertions, only `output` / `syscalls` assertions (no `quality`), and the `replay` provider. A violating suite is rejected before execution. _Added in 0.11.0._ |
+| `--tier1` | `bool` | `false` | Enforce the Tier1 discipline (`agtest.ValidateTier1`): non-empty assertions, only `output` / `syscalls` assertions (no `quality`), and the `replay` provider. A violating suite is rejected before execution. |
 
 **Output (text mode):**
 
 ```
 [agtest] running 3 test case(s)...
 
-  + test-greeting (1.2s)
-  x test-analysis (3.5s)
-    exit_code: expected 0, got 1
+  ✓ test-greeting (1.2s)
+  ✗ test-analysis (3.5s)
+    output: output does not contain "security"
+      expected: security
+      actual: ...
   - test-skip (skipped)
 
 [agtest] 3 total, 1 passed, 1 failed, 1 skipped, 0 errors (4.7s)
@@ -900,7 +983,7 @@ $ rnix agtest tests/ --timeout 120000 --json
 $ rnix agtest tests/agtest/tier1/ --tier1        # PR-gate discipline
 ```
 
-**Subcommand: `rnix agtest import <uuid>`** _(Added in 0.11.0)_
+**Subcommand: `rnix agtest import <uuid>`**
 
 Turn a persisted process run into a Tier1 regression-case skeleton — the "failure → case" workflow that closes the regression loop. Reads the process's `steps.jsonl` / `proc-info.json` / `events.jsonl` **directly from disk** (no daemon required) and writes a case-file + replay response-script pair for manual review.
 
@@ -983,7 +1066,7 @@ Show agent collaboration topology and reinforced paths.
 
 ```
 Usage: rnix topology
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 **Output Sections:**
@@ -1049,7 +1132,7 @@ Show immune daemon status, behavior profiles, alerts, and suspended processes.
 
 ```
 Usage: rnix immune status
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 **Output:** Running status, profile count, active monitors, threat memory, behavior profile table (agent template, samples, token rate, duration, last updated), alerts with remediation actions, and suspended process list.
@@ -1072,7 +1155,7 @@ Usage: rnix immune similarity [agent-name]
 Arguments: [agent-name] — Optional agent name (0 or 1 argument)
 ```
 
-**Subcommand: `rnix immune forget [template]`** _(Added in 0.13.0)_
+**Subcommand: `rnix immune forget [template]`**
 
 Remove learned threat signatures from the immune threat memory — the corrective handle when a signature was learned from a false positive.
 
@@ -1083,7 +1166,7 @@ Usage: rnix immune forget [template] [--metric <syscall>] | --all
 | Flag | Description |
 |------|-------------|
 | `--metric` | Only remove the signature for one metric (syscall name) |
-| `--all` | Clear the entire threat memory (no template argument needed) |
+| `--all` | Clear the entire threat memory (cannot be combined with a template or `--metric`) |
 
 Threat signatures are stored per project, deduplicated, and expire after `threat_ttl_days` (default 30) with a cap of `max_threats` (default 500).
 
@@ -1092,6 +1175,7 @@ Threat signatures are stored per project, deduplicated, and expire after `threat
 ```
 $ rnix immune status
 Immune Daemon: running (uptime: 5m30s)
+Mode: enforce
 Security: OK
 Profiles: 3
 Active Monitors: 2
@@ -1099,7 +1183,7 @@ Threat Memory: 0 signatures
 
 $ rnix immune resume 42
 $ rnix immune similarity code-analyst
-$ rnix immune forget sa-orchestrator --metric Shutdown
+$ rnix immune forget sa-orchestrator --metric Write
 ```
 
 ### 4.33 rnix config — Configuration Management {#rnix-config}
@@ -1118,7 +1202,7 @@ Display the active feature profile and individual feature flags. Attempts to con
 
 ```
 Usage: rnix config show
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 **Daemon Running — Output Example:**
@@ -1176,7 +1260,7 @@ List the MCP mounts the daemon currently holds. This is a pure read: when the da
 
 ```
 Usage: rnix mcp list
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 **Subcommand: `rnix mcp test <name>`**
@@ -1203,7 +1287,7 @@ Re-parse `mcp.yaml` and swap the daemon's MCP server registry without a restart.
 
 ```
 Usage: rnix mcp reload
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 ---
@@ -1220,18 +1304,20 @@ Subcommands:
 
 **Subcommand: `rnix check mcp`**
 
-Check that the host has the binaries needed to run the MCP servers declared in `mcp.yaml`. It probes `node` + `npx` by default; if any server references `playwright`, it additionally probes for a Chromium install (`npx playwright install chromium`). Reports a `pass` / `warn` / `fail` status — a `fail` exits `1`.
+Check that the host has the binaries needed to run the MCP servers declared in the global `mcp.yaml`. It probes `node` + `npx` by default; if any server references `playwright`, it additionally probes for a Chromium install (`npx playwright install chromium`). Reports a `pass` / `warn` / `fail` status — a `fail` exits `1`.
 
 ```
 Usage: rnix check mcp
-Arguments: None (cobra.NoArgs)
+Arguments: None
 ```
 
 ---
 
 ### 4.36 rnix doctor — LLM Provider Health Diagnostics {#rnix-doctor}
 
-Run environment health checks across rnix configuration and each configured LLM provider. This is the LLM-provider counterpart to [`rnix check`](#rnix-check) (which focuses on subsystem prerequisites like MCP). It reports cwd, command resolvability, auth mode, and — with `--probe` — a live `"Respond with hello."` probe per provider. Reports a `pass` / `warn` / `fail` status. API keys are resolved from the project `.env` files exactly as a spawn resolves them (`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`, then the daemon environment), so keys that live only in `.env` are no longer reported as unset.
+Run environment health checks across rnix configuration and each configured LLM provider. This is the LLM-provider counterpart to [`rnix check`](#rnix-check) (which focuses on subsystem prerequisites like MCP). It reports cwd, command resolvability, auth mode, and — with `--probe` — a live `"Respond with hello."` probe per provider. Reports a `pass` / `warn` / `fail` status. API keys are resolved from the project `.env` files exactly as a spawn resolves them (`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`, then the daemon environment), so keys that live only in `.env` are found. Project-level providers are checked too.
+
+**Exit codes:** `0` pass / `1` fail / `2` warnings only.
 
 ```
 Usage: rnix doctor [--probe] [--provider <name>] [--json]
@@ -1256,7 +1342,7 @@ rnix doctor --json             # machine-readable output
 
 ### 4.37 rnix gc — Garbage-Collect Process Data {#rnix-gc}
 
-Remove terminated process data under `.rnix/data/steps/<uuid>/` that exceeds the active retention policy (`gc.retention_days` / `gc.max_entries` in `~/.config/rnix/config.yaml`). Running and Suspended processes are **never** eligible — gc cannot kill live work. Bulk operations (more than 100 candidates) prompt for confirmation unless `--force` or `--json` is provided.
+Remove the data of ended processes (by default under `~/.local/share/rnix/`) that exceeds the retention policy: `gc.retention_days` and `gc.max_entries` in `~/.config/rnix/config.yaml`. If neither is set, process data is kept forever. The daemon must be running. Running and Suspended processes are **never** eligible — gc cannot kill live work. Bulk operations (more than 100 candidates) prompt for confirmation unless `--force` or `--json` is provided.
 
 ```
 Usage: rnix gc [--dry-run] [--force] [--json]
@@ -1279,255 +1365,65 @@ rnix gc --json           # Machine-readable output (implies --force)
 
 ---
 
-
-### 9.1 rnix top — Real-time Process Monitor
-
-```
-Usage: rnix top
-```
-
-TUI real-time display of process tree, status, token consumption, and execution progress. Supports interactive operations (kill, strace, detail view).
-
-### 9.2 rnix log — Reasoning Log
-
-```
-Usage: rnix log <pid> [--filter <category>]
-Categories: think | tool | output
-```
-
-Displays reasoning logs categorized as `[think]`/`[tool]`/`[output]`.
-
-### 9.3 rnix compose — Multi-Agent Orchestration
-
-```
-Usage: rnix compose up [--json]
-      rnix compose down
-```
-
-`up` starts the DAG workflow from `compose.yaml`. `down` terminates all processes and cleans up resources.
-
-### 9.4 rnix skill — Skill Package Management
-
-```
-Usage: rnix skill install <name>
-      rnix skill search <keyword>
-      rnix skill update [name]
-      rnix skill list
-```
-
-### 9.5 rnix gdb — Interactive Debugging
-
-```
-Usage: rnix gdb <pid>
-```
-
-GDB-style interactive debugger with breakpoint support (syscall/reasoning/quality/budget), single-stepping, state inspection, and runtime parameter hot-modification.
-
-Subcommands: `break`, `continue`, `step`, `inspect`, `set`, `detach`
-
-### 9.6 rnix record / replay — Time-Travel Debugging
-
-```
-Usage: rnix record start|stop <pid>
-      rnix record list
-      rnix replay <record-id>
-```
-
-Full execution recording (syscall + LLM calls + context snapshots). Replay supports forward/backward navigation, context diff, and fork-continue branch exploration.
-
-### 9.7 rnix trace / blame — Distributed Tracing
-
-```
-Usage: rnix trace <trace-id>
-      rnix trace blame <trace-id>
-```
-
-Cross-process causal chain tracing. `blame` automatically analyzes the critical path with the highest duration, token usage, or errors.
-
-### 9.8 rnix ctx-profile — Context Analysis
-
-```
-Usage: rnix ctx-profile <pid>
-```
-
-Analyzes context usage: active/warm/cold/leaked classification, top consumer identification, and growth trend prediction.
-
-### 9.9 rnix agtest — Reasoning Regression Testing
-
-```
-Usage: rnix agtest <file-or-dir> [--dry-run] [--timeout <ms>] [--json] [--verbose]
-```
-
-Declarative YAML test cases with three assertion types (reasoning/syscall/quality), supporting batch execution and CI integration.
-
-### 9.10 rnix dashboard — Visual Debugging Panel
-
-```
-Usage: rnix dashboard [--replay <record-id>]
-```
-
-Multi-pane TUI: agent tree, trace timeline, context heatmap. Supports offline replay.
-
-### 9.11 rnix intent — Declarative Intent
-
-```
-Usage: rnix intent status
-      rnix intent list
-```
-
-LLM-driven intent decomposition with Reconciler for continuous reconciliation. `status` / `list` inspect intent state. To declare a new intent use the top-level `rnix apply "<description>"` (see §4.22).
-
-### 9.12 rnix serve — LLM Gateway
-
-```
-Usage: rnix serve [--port <port>]
-Default: localhost:8080
-```
-
-OpenAI-compatible HTTP server. Endpoints: `/v1/chat/completions` (sync + SSE streaming), `/v1/models`. The model parameter supports `provider:model` composite format routing.
-
-### 9.13 rnix immune — Security Monitoring
-
-```
-Usage: rnix immune status
-```
-
-Shows Immune Daemon status: monitored process count, active alerts, suspended processes, and threat memory entries.
-
-### 9.14 rnix reputation — Reputation System
-
-```
-Usage: rnix reputation [agent-name]
-```
-
-View historical performance of Agent templates: success rate, token efficiency, SLA compliance, reputation score.
-
-### 9.15 rnix lineage — Differentiation Lineage
-
-```
-Usage: rnix lineage <pid>
-```
-
-View the complete differentiation path of a stem agent: base → auto-matched Skills → runtime-loaded Skills.
-
-### 9.16 rnix topology — Collaboration Topology
-
-```
-Usage: rnix topology
-```
-
-Shows agent collaboration topology: collaboration frequency, capability overlap, and reinforced paths.
-
-### 9.17 rnix synergy — Skill Synergy
-
-```
-Usage: rnix synergy list
-```
-
-Shows known effective Skill combinations and their historical performance improvement data.
-
-### 9.19 rnix run — AgentShell Script
-
-```
-Usage: rnix run <script.ash>
-```
-
-Execute AgentShell script files. Supports shebang `#!/usr/bin/env rnix run`.
-
-### 9.20 rnix config — Configuration Management
-
-```
-Usage: rnix config show
-```
-
-Display active feature profile and flags. Connects to daemon for live state; falls back to global config file if daemon is not running.
-
----
-
-### 9.21 rnix mcp — MCP Server Inspection
-
-```
-Usage: rnix mcp list | test <name> | logs <name>
-```
-
-Inspect MCP mounts on the daemon: `list` active mounts, `test` a configured server with a 4-stage probe, or tail a server's captured `logs`. See [§4.34](#rnix-mcp).
-
----
-
-### 9.22 rnix check — Subsystem Diagnostics
-
-```
-Usage: rnix check mcp
-```
-
-Verify a subsystem's host prerequisites (`mcp`: node, npx, optional Chromium). Reports `pass` / `warn` / `fail`. See [§4.35](#rnix-check).
-
----
-
 ## 10. VFS Path Extensions
 
 ### 10.1 /dev/llm/* — Multi-Provider Devices
 
-Dynamically registered via `providers.yaml`. One VFS path per provider:
+Each provider in `providers.yaml` is registered as `/dev/llm/<name>`. `rnix init` creates these three:
 
-| Path | Driver Type | Description |
-|------|-------------|-------------|
-| `/dev/llm/claude` | CLI | Claude Code CLI |
-| `/dev/llm/cursor` | CLI | Cursor CLI |
-| `/dev/llm/qwen` | CLI | Qwen Code CLI |
-| `/dev/llm/ollama` | HTTP API | Ollama (local) |
-| `/dev/llm/groq` | HTTP API | Groq Cloud |
-| `/dev/llm/deepseek` | HTTP API | DeepSeek API |
-| `/dev/llm/gemini` | Native API | Google Gemini |
-| `/dev/llm/openai` | Native API | OpenAI GPT-4, GPT-4o |
-| `/dev/llm/anthropic-api` | Native API | Claude (via Anthropic SDK) |
-| `/dev/llm/<custom>` | HTTP API | Any OpenAI-compatible API |
+| Path | Driver | Description |
+|------|--------|-------------|
+| `/dev/llm/deepseek` | `openai` | DeepSeek API (default provider) |
+| `/dev/llm/claude` | `claude-cli` | Claude Code CLI |
+| `/dev/llm/cursor` | `cursor-cli` | Cursor CLI |
+
+Add your own with any of these drivers: `claude-cli`, `cursor-cli`, `qwen-cli`, `codex-cli`, `openai` (also for OpenAI-compatible APIs), `openai-responses`, `anthropic` and `gemini`. See [LLM Providers](/guide/llm-providers).
 
 ### 10.2 /mnt/mcp/* — MCP Mount Points
 
-Auto-mounted during Spawn, format `/mnt/mcp/{pid}-{serverName}`. Sub-paths map to MCP protocol operations (see VFS Path Specification §2 for MCP sub-path table).
+Auto-mounted during Spawn, format `/mnt/mcp/{pid}-{serverName}`. Sub-paths map to MCP protocol operations (see [VFS Path Specification](/reference/vfs) for the sub-paths).
 
 ### 10.3 /dev/memory/* — Memory Devices
 
 Persistent knowledge management for agents. Three sub-devices:
 
-| Path | Description |
-|------|-------------|
-| `/dev/memory/commit` | Write persistent knowledge entries (add/replace/remove/snapshot/capacity) |
-| `/dev/memory/recall` | Search historical conversations and extracted knowledge (read-only) |
-| `/dev/memory/profile` | Manage user profile (role, preferences, expertise) |
+| Path | Tool | Description |
+|------|------|-------------|
+| `/dev/memory/commit` | `MemoryCommit` | Write persistent knowledge entries (add/replace/remove/snapshot/capacity) |
+| `/dev/memory/recall` | `MemoryRecall` | Search historical conversations and extracted knowledge (read-only) |
+| `/dev/memory/profile` | `MemoryProfile` | Manage user profile (role, preferences, expertise) |
 
 See [VFS Path Specification](/reference/vfs) for detailed request formats.
 
 ### 10.4 /dev/tasks — Task Management
 
-Dynamic task management for agents. Supports `task_create`, `task_update`, and `task_list` operations.
+A task list for the agent, with the tools `TaskCreate`, `TaskUpdate`, `TaskList` and `TaskGet`.
 
 ### 10.5 /dev/tty — Interactive User Q&A
 
-Allows agents to ask the user questions during execution. Questions are forwarded via IPC and block until a response is received.
+Lets agents ask the user questions during execution with `AskUserQuestion`. The agent waits for the answer.
 
 ### 10.6 /dev/skills/manage — Dynamic Skill Management
 
-Runtime skill lifecycle management. Agents can create, modify, or delete skills programmatically.
+Lets agents create, patch or delete skills with `SkillManage`.
 
 ### 10.7 /dev/web — Web Access
 
-Web access capabilities: URL fetching with HTML-to-markdown conversion and web search with domain filtering.
+`WebFetch` fetches a URL and converts HTML to markdown. `WebSearch` searches the web, with domain filtering.
 
 ### 10.8 /dev/lsp — LSP Code Intelligence
 
-Language Server Protocol integration for code intelligence. Supports `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, and more.
+Code intelligence through language servers. Supports `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, and more.
 
 ### 10.9 /dev/cron — Scheduled Jobs
 
-Manages scheduled recurring jobs. When a job triggers, it spawns a new agent process with the configured intent.
+Manages scheduled jobs with `CronCreate`, `CronList` and `CronDelete`. When a job triggers, it spawns a new agent process with the configured intent.
 
 ---
 
 ## 11. Extended Type Reference
 
-### 11.1 Signal Complete Definitions (Phase 2 Update)
+### 11.1 Signals
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -1539,19 +1435,29 @@ Manages scheduled recurring jobs. When a job triggers, it spawns a new agent pro
 
 ### 11.2 Unified Reasoning Loop
 
-Single `reasonStep` loop where LLM autonomously selects ActionType each step: tool_call, plan, spawn, complete, specialize, replan, text. `planning: true/false` (default true) controls whether plan guidance is injected. Built-in circuit breaker: 3 consecutive tool_call/spawn failures trigger automatic termination.
+In each step the LLM chooses what to do next: `tool_call`, `plan`, `spawn`, `complete`, `specialize`, `discover_skill`, `replan` or `text`. `planning: true/false` in `agent.yaml` (default true) controls whether planning is available.
 
-### 11.3 ExitStatus Exit Code Conventions (Complete)
+A circuit breaker ends the process after 3 identical tool errors in a row (8 for timeouts), or after 6 accumulated tool errors. `NOT_FOUND` and `PERMISSION` errors do not count, and every success lowers the accumulated count.
+
+### 11.3 Process Exit Codes {#process-exit-codes}
+
+These are the exit codes of an agent process, as returned by [`rnix wait`](#rnix-wait). For the exit codes of the `rnix` command itself, see section 4.1.
 
 | Code | Reason | Description |
 |------|--------|-------------|
-| `0` | `"completed"` | Normal completion |
-| `1` | `"unexpected exit"` | Unexpected exit |
-| `1` | `"max steps exceeded"` | Exceeded maximum reasoning steps |
-| `1` | Error description | Error during reasoning |
-| `2` | `"budget_exhausted"` | Cumulative token budget exceeded (`max_tokens`), self-suspended |
-| `2` | `"max_turns_reached"` | Maximum reasoning turns exceeded, self-suspended |
-| `2` | `"loop_detected"` | The same action produced the same result repeatedly (2× `loop_threshold`), self-suspended |
-| `2` | `"quota_exhausted"` | Provider quota window exhausted (or required wait exceeds the retry budget); suspended; resumed automatically when the provider declared the reset time, otherwise resume manually |
-| `2` | `"user_suspended"` | User-initiated suspension (SIGPAUSE) |
-| `3` | `"context_full"` | Per-step input tokens exceeded `context_budget`, self-suspended (recoverable via resume) |
+| `0` | `completed` | Normal completion |
+| `1` | `completed_with_N_failed_children` | The process finished, but N child processes failed |
+| `1` | `circuit_breaker: ...` | Too many tool errors |
+| `1` | `max steps exceeded` | `--max-steps` was reached |
+| `1` | `interrupted` | The process was stopped by a signal |
+| `1` | `no answer: ...` / `empty_llm_response` | The model returned no usable answer |
+| `1` | Error description | Any other error |
+| `2` | `suspended: budget_exhausted` | The token or cost limit was reached |
+| `2` | `suspended: loop_detected` | The same action kept producing the same result (2× `loop_threshold`) |
+| `2` | `suspended: quota_exhausted` | The provider's quota is used up. Resumes by itself when the provider reported a reset time, otherwise resume it manually |
+| `2` | `suspended: user_suspended` | Suspended by the user |
+| `2` | `suspended: daemon_shutdown` | The daemon stopped. Resumes by itself when the daemon starts again |
+| `2` | `max_turns_reached` | The agent CLI of a CLI provider used up its turns. The process has ended |
+| `3` | `suspended: context_full` | The context is full, even after compaction |
+
+Suspended processes keep their progress; continue them with `rnix resume`.

@@ -10,14 +10,25 @@ Rnix configuration has three independent dimensions:
 
 ### 1. Config Layering (XDG-style)
 
-YAML config files (`providers.yaml`, `config.yaml`, `web-search.yaml`) follow a **global + project** two-tier model:
+Configuration files live in two places:
 
 | Tier | Location | Purpose |
 |------|----------|---------|
-| **Global** | `~/.config/rnix/` (or `$XDG_CONFIG_HOME/rnix/`) | User-wide defaults |
-| **Project** | `<project>/.rnix/` | Project-specific overrides |
+| **Global** | `~/.config/rnix/` (or `$XDG_CONFIG_HOME/rnix/`) | User-wide settings |
+| **Project** | `<project>/.rnix/` | Project-specific settings |
 
-YAML files deep-merge: project values override global values.
+Each file has its own rule for combining the two:
+
+| File | Global | Project | How they combine |
+|------|--------|---------|------------------|
+| `providers.yaml` | Yes | Yes | Merged per provider `name`; project fields win |
+| `mcp.yaml` | Yes | Yes | Merged per server name; a project server replaces the global one |
+| `web-search.yaml` | Yes | Yes | The project file replaces the global file |
+| `config.yaml` | Yes | No | Read only from the global directory |
+| `init.yaml` | Yes | No | Read only from the global directory |
+| `compose.yaml` | No | Yes | Project only |
+
+The project directory is found by walking up from the current directory until a `.rnix/` directory is found.
 
 ### 2. Skill Storage (agentskills.io 2×2 model)
 
@@ -35,7 +46,7 @@ Priority: `project/native > project/agents > user/native > user/agents`. See [Sk
 
 ### 3. Data Directory (sessions & history)
 
-Runtime artifacts — reasoning steps, checkpoints, `events.jsonl`, and resumable history — are **not** stored next to your config. They live in a single global **data directory**, resolved in this order:
+Runtime data — reasoning steps, checkpoints, events and resumable history — is **not** stored next to your config. It lives in a single global **data directory**, resolved in this order:
 
 | Priority | Source | Resulting path |
 |----------|--------|----------------|
@@ -47,6 +58,7 @@ Under the data directory, every project gets its own subtree in a **project regi
 
 ```
 <data-dir>/
+├── global/                      ← processes without a project
 └── projects/
     ├── my-api-3f9a1c2b/         ← <sanitized-basename>-<hash8>
     │   └── steps/
@@ -57,15 +69,15 @@ Under the data directory, every project gets its own subtree in a **project regi
 
 The ID is `<sanitized-basename>-<hash8>`, where `hash8` is the first 4 bytes of `sha256(absolute-project-path)`. The hash keeps two projects that share a basename (e.g. two different `api/` folders) from colliding, while the basename keeps the directory readable. Centralizing data this way lets `rnix ps -a`, `rnix record`, `rnix replay`, and `rnix resume` enumerate history **across every project** from one root, and lets [garbage collection](#garbage-collection) apply `retention_days` / `max_entries` globally.
 
-> Older releases stored session data in a cwd-relative `<project>/.rnix/data/steps/`. That location is superseded by the global data directory — `.rnix/` now holds only config, state, and skills.
-
 ### Directory Structure
 
 ```
-~/.config/rnix/                  ← Global config (created by rnix init)
-├── providers.yaml
-├── config.yaml
-├── web-search.yaml
+~/.config/rnix/                  ← Global config
+├── providers.yaml               ← created by rnix init
+├── config.yaml                  ← created by rnix init (comments only)
+├── init.yaml                    ← created by rnix init (no services)
+├── mcp.yaml                     ← optional; rnix init --with-mcp-examples
+├── web-search.yaml              ← optional
 ├── agents/                      ← Global agent definitions
 │   └── code-analyst/
 │       ├── agent.yaml
@@ -78,16 +90,14 @@ The ID is `<sanitized-basename>-<hash8>`, where `hash8` is the first 4 bytes of 
 └── web-research/                ←   Shared with Cursor, OpenCode, etc.
     └── SKILL.md
 
-<project>/.rnix/                  ← Project config (created by rnix init)
-├── providers.yaml
-├── config.yaml
-├── init.yaml
-├── compose.yaml
-├── web-search.yaml
+<project>/.rnix/                 ← Project config
+├── providers.yaml               ← optional
+├── mcp.yaml                     ← optional
+├── web-search.yaml              ← optional
+├── compose.yaml                 ← optional
 ├── agents/                      ← Project agent definitions
 ├── skills/                      ← Project skills (native namespace)
-└── state/                       ← Runtime state (trust marker, etc.)
-                                 ← (session data lives in the global data dir — see "3. Data Directory")
+└── state/                       ← Runtime state
 
 <project>/.agents/skills/        ← Project skills (agents namespace, agentskills.io standard)
 └── shared-util/                 ←   Shared across tools in the project
@@ -98,35 +108,33 @@ The ID is `<sanitized-basename>-<hash8>`, where `hash8` is the first 4 bytes of 
 
 ### Merge Rules
 
-- **YAML files** (`providers.yaml`, `config.yaml`, `web-search.yaml`): Deep merge — project overrides global
-- **Agent directories** (`agents/`): Shadow — project agent with same name completely replaces global agent
-- **Skill directories** (`skills/`): Shadow with 2×2 priority — `project/native > project/agents > user/native > user/agents`. Winning copy completely replaces shadowed copies.
+- **`providers.yaml`**: Deep merge. Providers are matched by `name`, so a project can change one field of a global provider or add a new one. Lists inside a provider are replaced.
+- **`mcp.yaml`**: Merged by server name.
+- **`web-search.yaml`**: No merging; the project file replaces the global one.
+- **Agents** (`agents/`): When project and global define an agent with the same name, their `agent.yaml` files are deep-merged with the project's fields winning (lists are replaced). `instructions.md` comes from the project if it has one, otherwise from the global agent.
+- **Skills** (`skills/`): No merging. The copy with the highest priority (`project/native > project/agents > user/native > user/agents`) replaces the others.
 
-> **Exception — `init.yaml`**: The daemon is a single per-user process, so its bootstrap config is read **only** from the global `~/.config/rnix/init.yaml`. It does **not** participate in the project-level merge and a project `.rnix/init.yaml` is never read.
+> **`config.yaml` and `init.yaml` are global only**: The daemon is a single per-user process, so both are read **only** from `~/.config/rnix/`, when the daemon starts. The same files under `.rnix/` have no effect.
 
 ### Initialization
 
 ```bash
-# Create both global (~/.config/rnix/) and project (.rnix/) directories
-$ rnix init
-[init] created ~/.config/rnix/
-[init] created .rnix/
+# Create both the global (~/.config/rnix/) and the project (.rnix/) directory
+rnix init
 
-# With MCP example configurations
-$ rnix init --with-mcp-examples
-[init] created ~/.config/rnix/
-[init] created .rnix/
-[init] added agents/playwright-demo/ with MCP Playwright config
-[init] added agents/github-assistant/ with MCP GitHub config
+# Also write an example mcp.yaml with a Playwright server to the global directory
+rnix init --with-mcp-examples
 ```
 
-`rnix init` is idempotent — it skips existing files and directories. `--with-mcp-examples` runs preflight checks to verify required binaries (e.g., `npx`) are available before creating example configs.
+`rnix init` is idempotent: it skips what already exists. The global directory also receives the built-in agents and skills. In the project it creates `agents/`, `skills/`, `data/`, `state/` and a `config.yaml` that contains only comments; add `providers.yaml` and the other files yourself when you need them.
+
+`--with-mcp-examples` never overwrites an existing `mcp.yaml`. See [MCP Integration](/guide/mcp-integration#rnix-init-with-mcp-examples).
 
 ---
 
 ## config.yaml — Global Configuration
 
-Located at `~/.config/rnix/config.yaml` (global) and optionally `.rnix/config.yaml` (project override).
+Located at `~/.config/rnix/config.yaml`. It applies to all projects and is read when the daemon starts; after a change, run `rnix daemon stop` and the next command starts a daemon with the new settings.
 
 ### Feature Profiles
 
@@ -145,7 +153,7 @@ There are four named presets and a `custom` mode for fine-grained control:
 **Configuration:**
 
 ```yaml
-# .rnix/config.yaml or ~/.config/rnix/config.yaml
+# ~/.config/rnix/config.yaml
 features:
   profile: full   # baseline | core | adaptive | full | custom
   custom:         # only used when profile is "custom"
@@ -179,7 +187,7 @@ features:
 Set `RNIX_FEATURE_PROFILE` to override the config file setting. Valid values: `baseline`, `core`, `adaptive`, `full`, `custom`. Invalid values produce a warning and fall back to `full`.
 
 ```bash
-RNIX_FEATURE_PROFILE=baseline rnix "analyze this code"
+RNIX_FEATURE_PROFILE=baseline rnix -i "analyze this code"
 ```
 
 ::: warning Read once at daemon startup
@@ -198,49 +206,105 @@ See [Feature Profiles & Ablation](/guide/emergence#feature-profiles-ablation) fo
 
 ### Garbage Collection
 
+The daemon cleans up and compresses process data in the background. With the default settings, process history is kept forever; only old raw captures are deleted.
+
 ```yaml
 gc:
-  retention_days: 30      # Delete dead_at entries older than N days; 0 = disabled
-  max_entries: 500        # Keep at most N history entries; 0 = disabled
-  interval_seconds: 3600  # Background scan period (min 60, default 1h)
+  retention_days: 0         # Delete processes that ended more than N days ago
+  max_entries: 0            # Keep at most N processes in the history
+  interval_seconds: 3600    # Scan period (minimum 60)
+  raw_retention_days: 30    # Delete raw.jsonl not written for N days
+  raw_max_total_mb: 10240   # Delete the oldest raw.jsonl beyond this total
+  compress_after_days: 1    # Compress records not written for N days
 ```
 
-- `retention_days` and `max_entries` are combined — hitting either triggers cleanup
-- Set both to 0 to disable the GC daemon entirely
-- Running and Suspended processes are permanently exempt
+The values shown are the defaults. Except for `interval_seconds`, `0` turns a rule off.
 
-See [Process Resume](/guide/process-resume#garbage-collection) for GC CLI usage.
+- `retention_days` and `max_entries` are combined — hitting either makes a process eligible for deletion
+- Running and Suspended processes are never deleted
+- Deleting `raw.jsonl` does not affect resume
+- Compression turns `steps.jsonl`, `events.jsonl` and `raw.jsonl` of finished processes into `.zst` files. Rnix commands read them as before, and resume restores them
+
+```bash
+rnix gc --dry-run          # Preview candidates
+rnix gc                    # Clean up; asks for confirmation above 100 entries
+rnix gc --force            # Skip the confirmation
+rnix gc --json             # JSON output (implies --force)
+```
+
+See [Process Resume](/guide/process-resume#garbage-collection) for details.
 
 ### Raw Capture
 
-Rnix records the raw request and response of every LLM call — the HTTP body for API drivers, and the full command invocation plus output for CLI drivers — so you can verify exactly what was sent (prompts, `reasoning_effort`, `thinking_budget`, temperature, …). Captures are **enabled by default**.
+Rnix records the raw request and response of every LLM call — the HTTP body for API drivers, and the full command invocation plus output for CLI drivers — so you can verify exactly what was sent (prompts, `reasoning_effort`, temperature, …). Captures are **enabled by default**.
 
 ```yaml
 raw_capture:
-  enabled: true            # default true; set false to disable raw logging globally
-  max_output_bytes: 4194304  # per-record truncation limit (default 4 MB)
+  enabled: true              # default true; false disables raw logging
+  max_output_bytes: 4194304  # size limit per record (default 4 MB)
 ```
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Master switch; `false` stops all processes from writing `raw.jsonl` |
-| `max_output_bytes` | `4194304` (4 MB) | Any single request/response field larger than this is truncated in place (per-record, not per-field); the record is marked `truncated: true` |
+| `max_output_bytes` | `4194304` (4 MB) | Size limit for one record. A larger record has its longest text fields replaced by a `<truncated: …>` marker until it fits, and is marked `truncated: true` |
 
 Behavior:
 
-- Each successful `reasonStep` appends one NDJSON line to `<data-dir>/.../steps/<uuid>/raw.jsonl`, alongside `steps.jsonl` / `events.jsonl`. The file is created lazily — a driver that never produces a capture leaves no empty file.
+- Each LLM call appends one NDJSON line to `<data-dir>/.../steps/<uuid>/raw.jsonl`, alongside `steps.jsonl` / `events.jsonl`. The file is created lazily — a driver that never produces a capture leaves no empty file.
 - **Failed calls are captured too**, tagged with `outcome: "error"` and the error text, so the request that failed is still recoverable.
-- **Credentials are automatically redacted** before writing — authorization headers, API keys, and matching argv flags become non-reversible `redacted(len=…,prefix=…,sha256=…)` fingerprints. Reasoning-effort and model flags keep their real values.
-- `raw.jsonl` lives in the process's step directory and is cleaned up by the same [GC](#garbage-collection) `retention_days` / `max_entries` policy; Running and Suspended processes are exempt.
+- **Credentials are automatically redacted** before writing — authorization and API key headers and matching command-line flags become non-reversible `redacted(len=…,prefix=…,sha256=…)` fingerprints. Reasoning-effort and model flags keep their real values.
+- `raw.jsonl` is the largest file of a process, so it has [cleanup limits of its own](#garbage-collection): `raw_retention_days` and `raw_max_total_mb`.
 - Raw capture is an **orthogonal kernel-level setting** — independent of the `features` profile, so a `baseline` profile does not turn it off.
 
 Captures are queryable after the fact via `rnix strace <pid> --raw`, the Dashboard inspector's **Raw I/O** view, and the `get_raw_capture` IPC method. See [Debugging › Raw LLM I/O](/guide/debugging#raw-llm-io).
+
+### Other Sections
+
+The values shown are the defaults:
+
+```yaml
+checkpoint:                    # how often a running process is saved
+  interval_steps: 5            # after this many steps...
+  interval_seconds: 30         # ...or this many seconds, whichever comes first
+
+intent:                        # rnix apply
+  timeout: "30m"               # per sub-task
+  max_steps: 90                # per sub-task
+  max_tokens: 1500000          # per sub-task
+  max_attempts: 3              # tries per sub-task
+  history_max: 200             # finished intents to keep; 0 = all
+
+memory:
+  enabled: true
+  writeback:
+    enabled: true
+  recall:
+    enabled: true
+    max_results: 20
+  user_profile:
+    enabled: true
+
+immune:
+  enabled: true
+  warn_only: true              # report anomalies without stopping the process
+  threat_ttl_days: 30          # 0 = never expire
+  max_threats: 500             # 0 = no limit
+
+shell:
+  command_timeout_seconds: 120 # default time limit of the Bash tool
+
+web:
+  allow_private_network: false # let WebFetch reach local and private addresses
+```
+
+See [Memory System](/guide/memory-system), [Intent System](/guide/intent-system), [Intelligence Emergence](/guide/emergence) and [Web Search](/guide/web-search#local-and-private-addresses).
 
 ---
 
 ## providers.yaml — LLM Providers
 
-This file defines available LLM providers. Located at `~/.config/rnix/providers.yaml` (global) and optionally `.rnix/providers.yaml` (project override).
+This file defines available LLM providers. Located at `~/.config/rnix/providers.yaml` (global) and optionally `.rnix/providers.yaml` (project, merged over the global file).
 
 ```yaml
 version: "1"
@@ -278,14 +342,14 @@ providers:
 | Field | Type | Description |
 |-------|------|-------------|
 | `version` | `string` | Config format version (`"1"`) |
-| `default_provider` | `string` | Default provider when none specified (default: `deepseek`) |
-| `providers[].name` | `string` | Provider name, maps to `/dev/llm/<name>` |
+| `default_provider` | `string` | Provider used when none is specified; must be in the list. If unset, the first provider in the list is used |
+| `providers[].name` | `string` | Provider name, maps to `/dev/llm/<name>`. Letters, digits, `_` and `-`; must be unique |
 | `providers[].driver` | `string` | Driver type (one of 8): `claude-cli`, `cursor-cli`, `qwen-cli`, `codex-cli`, `openai`, `openai-responses`, `gemini`, `anthropic` (plus `replay` for tests) |
 | `providers[].command` | `string` | CLI binary name override for CLI drivers |
 | `providers[].default_model` | `string` | Default model name |
-| `providers[].base_url` | `string` | API base URL (`openai`, `openai-responses`, `anthropic` drivers) |
-| `providers[].api_key_env` | `string` | Environment variable name for API key |
-| `providers[].timeout_sec` | `int` | Per-request timeout in seconds; `0` = driver default (5 min for CLI drivers) |
+| `providers[].base_url` | `string` | API base URL (HTTP drivers) |
+| `providers[].api_key_env` | `string` | Name of the environment variable that holds the API key (HTTP drivers). CLI drivers use the login of their CLI |
+| `providers[].timeout_sec` | `int` | How long the provider may stay silent before the request is cancelled, in seconds. With `mode: call` it limits the whole request. `0` = default (5 min for HTTP drivers, 15 min for CLI drivers) |
 | `providers[].grace_sec` | `int` | CLI grace period between `SIGTERM` and `SIGKILL`; `0` = driver default (20s) |
 | `providers[].models` | `map` | Per-model metadata, keyed by model name: `<model>: {context_window: N}`. Used to derive `context_budget` (context_window × 0.9) and the token scale for context usage and compaction. Read from both global and project-level `providers.yaml` |
 
@@ -308,8 +372,9 @@ For the full set of advanced provider options (`mode`, `max_tokens`, `cost_per_t
 
 1. `--provider` CLI flag (highest priority)
 2. `agent.yaml` → `models.provider` field
-3. `providers.yaml` → `default_provider`
-4. Built-in default: `deepseek`
+3. `default_provider` of the merged `providers.yaml`, or its first provider if unset
+
+Without any `providers.yaml`, Rnix uses a built-in list with `deepseek` (the default), `claude` and `cursor`.
 
 ### Model Resolution Priority
 
@@ -320,11 +385,13 @@ For the full set of advanced provider options (`mode`, `max_tokens`, `cost_per_t
 
 ### Reasoning Effort
 
-Set `reasoning_effort` on a provider (or per spawn) to control discrete reasoning strength. The value is passed through to the provider verbatim. It resolves through a four-tier fallback (per-spawn → agent → provider → native default) For Gemini, an effort level and `thinking_budget` are mutually exclusive (the level wins). For Anthropic they are independent: the effort goes to `output_config.effort`, while `thinking_mode` (derived as `adaptive` when an effort is set) selects the thinking type, and `thinking_budget` only applies to Claude 4.5 extended thinking. See [LLM Providers › Reasoning Effort](/guide/llm-providers#reasoning-effort) for details and the case-sensitivity note.
+Set `reasoning_effort` on a provider (or per spawn) to control discrete reasoning strength. The value is passed through to the provider verbatim. It resolves through a four-tier fallback (per-spawn → agent → provider → native default). For Gemini, an effort level and `thinking_budget` are mutually exclusive (the level wins). For Anthropic they are independent: the effort goes to `output_config.effort`, while `thinking_mode` (derived as `adaptive` when an effort is set) selects the thinking type, and `thinking_budget` only applies to Claude 4.5 extended thinking. See [LLM Providers › Reasoning Effort](/guide/llm-providers#reasoning-effort) for details and the case-sensitivity note.
 
 ### API Key Management
 
-API keys are referenced via environment variables — never stored directly in config files. Resolved from project `.env` files first, then daemon process environment.
+API keys are referenced via environment variables — never stored directly in config files. They are looked up in the project's `.env` files first, then in the environment of the daemon. If `api_key_env` is set but the variable is not, requests fail with an authentication error and nothing is sent.
+
+A project's `providers.yaml` cannot send a key used by your global `providers.yaml` to an address that the global file does not use with it; such a request is refused. To use another address in a project, put the key in the project's own `.env`, or add a provider with that `base_url` to the global file.
 
 ---
 
@@ -358,26 +425,40 @@ The project file fully overrides the global file (no merging). See [Web Search](
 
 ## Environment Files (.env)
 
-Rnix supports project-level `.env` files for managing API keys and other environment variables without polluting the daemon's process environment.
+Put API keys and other variables of a project into `.env` files in the project root (the directory that contains `.rnix/`).
 
 ### Loading Order
+
+Later files override earlier ones:
 
 1. `.env` — Base environment
 2. `.env.local` — Local overrides (gitignore this)
 3. `.env.{RNIX_ENV}` — Environment-specific (e.g., `.env.production`)
 4. `.env.{RNIX_ENV}.local` — Environment-specific local overrides
 
+### Syntax
+
+```bash
+# comment
+GROQ_API_KEY=abc123                  # comment after a space
+export EXA_API_KEY=abc123            # "export" is allowed
+GREETING="line one\nline two"        # double quotes: \n \t \" \\ are escapes
+LITERAL='kept as $written'           # single quotes: no escapes
+```
+
+Quoted values may span several lines. `$NAME` is not expanded. A line that cannot be parsed is skipped with a warning that names the line number; the remaining lines are still loaded.
+
 ### RNIX_ENV
 
 The `RNIX_ENV` environment variable selects which environment-specific files to load. Default: `development`.
 
 ```bash
-RNIX_ENV=production rnix "deploy the service"
+RNIX_ENV=production rnix -i "deploy the service"
 ```
 
 ### Project Isolation
 
-Each spawn request generates an independent environment snapshot from `.env` files. Variables are **not** written to `os.Setenv` — different projects' environments are fully isolated, even when sharing the same daemon.
+The files are read again for every spawn and apply only to that process. They are not added to the daemon's environment, so projects that share a daemon do not see each other's variables.
 
 ---
 
@@ -408,7 +489,6 @@ supervisors:
     children:
       - name: health-monitor
         intent: "Monitor system health and report anomalies"
-        agent: monitor
         model: deepseek-flash
         restart: permanent
 ```
@@ -422,9 +502,9 @@ supervisors:
 | `name` | `string` | Required | Display name for the service |
 | `type` | `string` | Required | Registered service type — one of `skill_registry`, `mcp_manager`, `log_aggregator` |
 | `required` | `bool` | `false` | `true` = bootstrap aborts if this service fails; `false` = warn and continue |
-| `config` | `map` | `{}` | Type-specific key/value options (e.g. `skill_registry` accepts `scan_path`) |
+| `config` | `map` | `{}` | Type-specific key/value options (`skill_registry` accepts `scan_path`, `mcp_manager` accepts `config_path`) |
 
-> `mcp_manager` is loaded **implicitly** even when omitted, so MCP servers declared in `mcp.yaml` are always resolvable by `rnix mcp test`/`rnix mcp list`. A user-declared `mcp_manager` service takes precedence over the implicit one.
+> `mcp_manager` is loaded **implicitly** even when omitted, so the servers in the global `mcp.yaml` can always be tested with `rnix mcp test`. A user-declared `mcp_manager` service takes precedence over the implicit one.
 
 ### Supervisors
 
@@ -433,9 +513,9 @@ supervisors:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `name` | `string` | Required | Display name for the supervisor tree |
-| `strategy` | `string` | `""` | Restart strategy for the tree |
-| `max_restarts` | `int` | `0` | Maximum restarts within `max_window` |
-| `max_window` | `duration` | `0` | Sliding window for the restart counter (e.g. `60s`) |
+| `strategy` | `string` | `one_for_one` | Restart strategy: `one_for_one`, `one_for_all` or `rest_for_one` |
+| `max_restarts` | `int` | `3` | Maximum restarts within `max_window` |
+| `max_window` | `duration` | `60s` | Sliding window for the restart counter |
 | `required` | `bool` | `false` | `true` = bootstrap aborts (and rolls back) on failure; `false` = warn and continue |
 | `children` | `[]object` | `[]` | Child processes supervised by this tree |
 
@@ -448,8 +528,8 @@ Each entry under `children` is a `ChildConfig`:
 | `agent` | `string` | Named agent definition (optional; empty = generic) |
 | `model` | `string` | Model override |
 | `provider` | `string` | Provider override |
-| `context_budget` | `int` | Per-step context window guard |
-| `restart` | `string` | Child restart policy |
+| `context_budget` | `int` | Input token limit per LLM call |
+| `restart` | `string` | `permanent` (default): always restart; `transient`: only after a failure; `temporary`: never |
 
 ---
 
@@ -482,29 +562,35 @@ agents:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `version` | `string` | Compose spec version (currently `"1.0"`) |
-| `intent` | `string` | Overall workflow description |
+| `version` | `string` | Required, `"1.0"` |
+| `intent` | `string` | Required. Overall workflow description |
 | `model` | `string` | Global default model (agents can override) |
 | `provider` | `string` | Global default provider (agents can override) |
 | `reasoning_effort` | `string` | Spec-level reasoning effort default (passthrough; agents can override) |
-| `token_budget` | `int` | Overall token budget for the workflow |
-| `agents` | `map` | Agent definitions |
+| `tools` | `[]string` | Tool limit for agents without their own `tools` |
+| `token_budget` | `int` | Tokens shared by all agents of the workflow |
+| `max_parallel` | `int` | How many agents may run at once; `0` = no limit |
+| `agents` | `map` | Required. Agent definitions |
 
 ### Agent Fields
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `intent` | `string` | Task description for this agent |
-| `agent` | `string` | Named agent definition (optional) |
+| `intent` | `string` | Required. Task description for this agent |
+| `agent` | `string` | Agent definition to use. Without it, an agent with the name of the node is used if there is one |
 | `model` | `string` | Model override for this agent |
 | `provider` | `string` | Provider override for this agent |
 | `reasoning_effort` | `string` | Reasoning effort override for this agent (passthrough) |
-| `skills` | `[]string` | Skill names to load for this agent |
-| `priority` | `string` | Scheduling priority: `high`, `normal`, `low` |
-| `max_tokens` | `int` | Per-process token budget |
-| `timeout_ms` | `int` | Execution timeout in milliseconds |
+| `tools` | `[]string` | The only tools this agent may use |
+| `skills` | `[]string` | Skills to load in addition to those of the agent |
+| `priority` | `string` | Share of `token_budget`: `high`, `normal`, `low` |
+| `max_tokens` | `int` | Token limit for this agent |
+| `timeout_ms` | `int` | Time limit in milliseconds |
 | `depends_on` | `map` | Dependencies: `<upstream>: completed` |
-| `candidates` | `[]string` | Candidate agents for auto-selection |
+| `candidates` | `[]string` | Agents to choose from; the one with the best record runs |
+| `sla` | `object` | Expectations that are checked afterwards |
+
+Unknown fields are an error, except names that start with `x-`. See [Compose](/guide/compose) for details.
 
 ### Running Compose Workflows
 
@@ -519,7 +605,7 @@ rnix compose resume --node <name>  # Resume a failed DAG node
 
 ## Agent Manifest — agent.yaml
 
-Each agent is defined by an `agent.yaml` file and an `instructions.md` file in `agents/<name>/` (global: `~/.config/rnix/agents/`, project: `.rnix/agents/`).
+Each agent is defined by an `agent.yaml` file and an `instructions.md` file (both required) in `agents/<name>/` (global: `~/.config/rnix/agents/`, project: `.rnix/agents/`).
 
 ```yaml
 name: code-analyst
@@ -534,14 +620,7 @@ skills:
   - code-analysis
   - security-scan
 mcp:
-  servers:
-    github:
-      command: "npx"
-      args: ["-y", "@anthropic/mcp-github"]
-      env:
-        GITHUB_TOKEN: "${GITHUB_TOKEN}"
-      timeout: 30s
-      max_output_tokens: 4096
+  - github              # a server defined in mcp.yaml
 ```
 
 ### Fields
@@ -553,35 +632,41 @@ mcp:
 | `models` | `object` | No | LLM model preferences |
 | `models.provider` | `string` | No | LLM provider name |
 | `models.preferred` | `string` | No | Preferred model name |
-| `models.fallback` | `string` | No | Fallback model name (same provider) |
-| `models.fallback_provider` | `string` | No | Cross-provider fallback; empty = same provider |
+| `models.fallback` | `string` | No | Fallback model name, used when a request to the primary model fails |
+| `models.fallback_provider` | `string` | No | Provider of the fallback model; empty = same provider |
 | `models.reasoning_effort` | `string` | No | Agent-level reasoning effort default (passthrough, no validation/case-mapping); empty = defer to provider snapshot |
-| `context_budget` | `int` | No | Per-step context window guard: max input tokens allowed in a single LLM call. When exceeded, the process self-suspends with exit code 3 (`context_full`) and can be resumed. `0` = auto-derive from `context_window × 0.9`; explicitly set values are clamped to `min(budget, context_window)`. |
-| `ctx_size` | `int` | No | Optional cap on the number of messages in context. Unset or `0` = no cap (the default since 0.13; context pressure is measured in tokens). An operational escape hatch; not carried across resume |
+| `context_budget` | `int` | No | Maximum input tokens in a single LLM call. When a step that still needs tools exceeds it, the context is compacted once; if that is not enough, the process suspends itself with exit code 3 (`context_full`) and can be resumed. Not applied to CLI providers. `0` = auto-derive from `context_window × 0.9`; explicitly set values are clamped to `min(budget, context_window)`. |
+| `ctx_size` | `int` | No | Optional cap on the number of messages in context. Unset or `0` = no cap. Not kept across resume |
 | `compact_timeout` | `string` | No | Timeout for context compaction, e.g. `"3m"`. Unset = derived from the provider's `timeout_sec` × 4 (minimum 30s). Cannot disable compaction |
 | `loop_threshold` | `int` | No | Repeated identical (action, input, result) steps before a loop warning; suspension at 2×. Default `30`; negative disables this track |
 | `coarse_loop_threshold` | `int` | No | Repeated (action, tool, result) steps ignoring input before a warning; suspension at 2×. Default `60`; negative disables this track |
-| `max_steps` | `int` | No | Maximum reasoning steps. `0` = use `DefaultMaxSteps` (currently `0`, i.e. no step-count limit). |
+| `max_steps` | `int` | No | Maximum reasoning steps. `0` = no limit. |
 | `max_tokens` | `int` | No | Maximum total tokens (0 = unlimited) |
 | `max_cost` | `float64` | No | Per-process cost budget in USD (0 = unlimited) |
 | `step_timeout` | `string` | No | Per-step timeout as a duration string, e.g. `"10m"` (default `"5m"`; `"0"` = disabled) |
 | `skills` | `[]string` | No | Referenced skill names |
-| `deferred_skills` | `[]string` | No | Skills loaded metadata-only; body loaded on `discover_skill` |
+| `deferred_skills` | `[]string` | No | Skills of which only name and description are loaded; the agent loads the body when it needs it |
 | `tools` | `[]string` | No | Agent-level tool declaration, unioned with skill allowed-tools |
 | `planning` | `bool` | No | Enable the planning capability (default `true` when unset) |
 | `project_doc` | `bool` | No | Inject the project-root `AGENTS.md` into the system prompt (default `true`; set `false` to disable) |
 | `language` | `string` | No | Preferred response language (e.g. `Chinese`, `English`); empty = no preference |
-| `mcp` | `object` | No | MCP server configurations |
+| `mcp` | `[]string` | No | Names of the MCP servers to mount, as defined in `mcp.yaml` |
 
-### MCP Server Config Fields
+### MCP Servers
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `command` | `string` | Yes | Executable to launch the MCP server |
-| `args` | `[]string` | No | Command-line arguments |
-| `env` | `map[string]string` | No | Environment variables (`${VAR}` expansion) |
-| `timeout` | `duration` | No | Per-server timeout (default: `30s`) |
-| `max_output_tokens` | `int` | No | Max tokens per tool output |
+`mcp` lists names; the servers themselves are defined in `mcp.yaml` (global or project). A name that is not defined there makes the agent fail to load.
+
+```yaml
+# ~/.config/rnix/mcp.yaml or .rnix/mcp.yaml
+servers:
+  github:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
+```
+
+See [MCP Integration](/guide/mcp-integration#mcp-yaml-fields) for all fields.
 
 ---
 
@@ -604,7 +689,7 @@ name: code-analysis
 description: >
   Analyze code quality, identify bugs, performance issues
   and security vulnerabilities.
-allowed-tools: /dev/fs /dev/shell /dev/web
+allowed-tools: Read Grep Bash WebSearch
 metadata:
   author: rnix
   version: "1.0"
@@ -617,8 +702,8 @@ metadata:
 ...
 
 ## Workflow
-1. Read source files via /dev/fs
-2. Run analysis via /dev/shell
+1. Read the source files
+2. Run the analysis tools
 3. Generate report
 ```
 
@@ -627,23 +712,30 @@ metadata:
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | `string` | Yes | Unique skill identifier |
-| `description` | `string` | No | Short description (~100 tokens) |
-| `allowed-tools` | `string` | Key field | Space-separated VFS device paths |
+| `description` | `string` | Yes | Short description (~100 tokens). A skill without it is skipped |
+| `allowed-tools` | `string` or list | No | Tool names or device paths, separated by spaces |
 | `metadata` | `map` | No | Arbitrary key-value pairs |
+| `search_hint` | `string` | No | Keywords that help an agent find the skill |
 
 ### allowed-tools and Security
 
-The `allowed-tools` field is the core of Rnix's permission model. A skill can only access VFS devices listed here:
+An agent may use the tools its skills list in `allowed-tools`, plus those in the `tools` field of its `agent.yaml`. An entry is a tool name, or a device path that stands for all tools of the device:
 
-| Device | Capability |
-|--------|------------|
-| `/dev/fs` | Host filesystem read/write |
-| `/dev/shell` | Shell command execution |
-| `/dev/llm/<provider>` | LLM inference |
-| `/dev/web` | Web search and fetch |
-| `/mnt/mcp/*` | MCP server tools |
+| Device | Tools |
+|--------|-------|
+| `/dev/fs` | `Read`, `Write`, `Edit`, `Glob`, `Grep` |
+| `/dev/shell` | `Bash` |
+| `/dev/web` | `WebSearch`, `WebFetch` |
+| `/dev/lsp` | `LSP` |
+| `/dev/tty` | `AskUserQuestion` |
+| `/dev/tasks` | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` |
+| `/dev/cron` | `CronCreate`, `CronDelete`, `CronList` |
 
-When multiple skills are loaded by an agent, their `allowed-tools` are **unioned** — the agent can access any device permitted by any of its skills. Empty `allowed-tools` means **no restrictions** (can access all devices).
+- With several skills, the lists are **unioned**.
+- If neither the agent nor its skills declare any tools, there is **no restriction**. If tools are declared but none is recognized, the spawn fails.
+- A child process never gets more tools than its parent.
+- MCP servers listed in `agent.yaml` are allowed automatically.
+- CLI providers (`claude-cli`, `codex-cli`, …) run their own tools, so these restrictions do not apply to them. Use their [permission mode](/guide/llm-providers#permission-mode) or [sandbox mode](/guide/llm-providers#codex-sandbox-mode).
 
 ---
 
@@ -654,11 +746,15 @@ When multiple skills are loaded by an agent, their `allowed-tools` are **unioned
 | `RNIX_ENV` | Select environment for `.env` file loading (default: `development`) |
 | `RNIX_ASCII` | Set to `1` to force ASCII mode (disable Unicode glyphs) |
 | `RNIX_FEATURE_PROFILE` | Feature profile override: `baseline`, `core`, `adaptive`, `full`, `custom` |
+| `RNIX_DATA_DIR` | Override the data directory (default: `~/.local/share/rnix`) |
+| `RNIX_SERVE_TOKEN` | API key that clients of `rnix serve` must send |
 | `XDG_CONFIG_HOME` | Override global config directory (default: `~/.config`) |
+| `XDG_DATA_HOME` | Parent of the data directory if `RNIX_DATA_DIR` is not set |
 | `XDG_RUNTIME_DIR` | Used to determine socket path |
 | `TAVILY_API_KEY` | Tavily search API key (auto-detected for `/dev/web`) |
 | `EXA_API_KEY` | Exa search API key (auto-detected for `/dev/web`) |
 | `RNIX_SEARCH_URL` | SearXNG instance URL (auto-detected for `/dev/web`) |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Proxy for `WebSearch` and `WebFetch` |
 
 ## Socket Path
 

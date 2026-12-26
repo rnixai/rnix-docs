@@ -1,99 +1,75 @@
 # IPC & Concurrency
 
-Rnix provides Unix-style inter-process communication (IPC) and a three-level concurrency model for multi-agent collaboration.
+Rnix agents work together as processes: a parent spawns children, output is piped from one process to the next, and signals control running processes. There is no direct agent-to-agent messaging and no shared memory between processes.
 
 ---
 
-## Message Passing — Send / Recv
+## Child Processes
 
-Agents can send typed messages to other processes by PID:
+The unit of concurrency is the **process**. Each process runs independently with its own PID, conversation context and FD table.
 
-```go
-// Send a message to PID 2
-kern.Send(senderPID, targetPID, data)
+An agent starts a child with the `Agent` tool. The child's result is returned to the parent as the tool result, so the parent decides how to use it. Spawning can be nested up to 4 levels deep, and a child never gets more tool access than its parent.
 
-// Block-receive next message
-msg, err := kern.Recv(pid)
-```
-
-Messages are queued per-process with buffered channels. `Recv` blocks until a message arrives or the queue is closed (on process exit).
+To run several agents with declared dependencies, use [Compose](/guide/compose). To let the LLM break a goal into sub-tasks, use [intents](/guide/intent-system).
 
 ---
 
 ## Pipes
 
-Connect one agent's output directly to another's input:
-
-```go
-writeFD, readFD, err := kern.Pipe(writerPID, readerPID)
-```
-
-In AgentShell, pipe syntax is even simpler:
+In AgentShell, `|` passes the result of one agent to the next:
 
 ```bash
 spawn "Analyze code" --agent=analyst | spawn "Generate docs"
 ```
 
-The `|` operator creates a pipe where the first agent's output becomes `[PIPE_INPUT]` context for the second.
+The second agent starts after the first one finishes. The first result is placed in front of its intent:
 
----
+```
+[PIPE_INPUT]
+<result of the first agent>
+[/PIPE_INPUT]
 
-## Process Groups
-
-Group multiple processes for batch operations:
-
-```go
-kern.JoinGroup(pid, groupID)      // Join a group
-kern.LeaveGroup(pid, groupID)     // Leave a group
-pids, _ := kern.GetProcGroup(gid) // List members
-kern.SignalGroup(groupID, signal)  // Broadcast signal to all members
+Generate docs
 ```
 
-Process groups are used by Compose orchestration for batch control — e.g., killing all agents in a workflow with a single `SignalGroup`.
+See [AgentShell](/guide/agentshell) for the full syntax.
 
 ---
 
 ## Signal System
 
-Five signals with configurable handling:
+Rnix has five signals:
 
-| Signal | Value | Blockable | Custom Handler | Default |
-|--------|-------|-----------|----------------|---------|
-| `SIGTERM` | 1 | Yes | Yes | Cancel context |
-| `SIGKILL` | 2 | No | No | Force cancel |
-| `SIGINT` | 3 | Yes | Yes | Cancel context |
-| `SIGPAUSE` | 4 | Yes | Yes | Pause reasoning loop |
-| `SIGRESUME` | 5 | Yes | Yes | Resume reasoning loop |
+| Signal | Value | Effect |
+|--------|-------|--------|
+| `SIGTERM` | 1 | Stop the process; if it has not exited after 10 seconds, it is killed |
+| `SIGKILL` | 2 | Stop the process at once |
+| `SIGINT` | 3 | Interrupt the process |
+| `SIGPAUSE` | 4 | Suspend the process and its running descendants |
+| `SIGRESUME` | 5 | Continue the process and its suspended descendants |
 
-```go
-// Send signal
-kern.Signal(pid, types.SIGPAUSE)
+`rnix kill <pid>` sends `SIGTERM`.
 
-// Block/unblock signals
-kern.SigBlock(pid, types.SIGTERM)
-kern.SigUnblock(pid, types.SIGTERM)  // delivers pending
-```
+### Pausing and Resuming
 
-**SIGPAUSE/SIGRESUME**: The reasoning loop calls `WaitIfPaused()` at each step start. When paused, the agent blocks until SIGRESUME. The `pausedAt` timestamp is recorded, and the dashboard freezes the elapsed timer at `PausedAt - CreatedAt`. The heartbeat monitor skips paused processes to avoid false stall detection.
+Pausing cancels the LLM request in flight, saves a checkpoint and moves the process to the Suspended state. Resuming continues after the last completed step.
 
-Signal delivery uses `resolveSignalDisposition` to atomically determine the dispatch path (blocked → pending / custom handler / default) within a single lock hold, preventing TOCTOU races.
+| Action | How |
+|--------|-----|
+| Pause a process and its descendants | Dashboard `p` key, or the IPC method `pause_subtree` |
+| Resume a process and its descendants | Dashboard `r` key, or the IPC method `resume_subtree` |
+| Suspend a single process | `rnix suspend <pid>` |
+| Resume by UUID | `rnix resume <uuid>` |
 
-### SignalTree
+Suspended time does not count as elapsed time, and suspended processes are not checked for stalls. See [Process Resume](/guide/process-resume).
 
-`SignalTree(pid, signal)` delivers a signal recursively to a process and all its living descendants, skipping zombie/dead processes. Returns the count of affected processes.
-
-```go
-affected, err := kern.SignalTree(pid, types.SIGPAUSE)  // Pause entire subtree
-affected, err := kern.SignalTree(pid, types.SIGRESUME)  // Resume entire subtree
-```
-
-Used by the dashboard `p` key for tree-wide pause/resume toggle. The IPC method `signal_tree` exposes this as a client-callable operation.
+The IPC method `signal_tree` sends any signal to a process and all its descendants and returns the number of affected processes.
 
 ---
 
 ## Synchronous Wait
 
-`rnix wait <pid>` blocks until a process reaches a terminal state and then propagates its exit code, giving external tooling a Unix `waitpid`-style join point for any process — not only ones it spawned. An already-finished process returns immediately from history. A `--timeout` bounds the wait (exiting with code 124 if it elapses), and `--json` emits a machine-readable result.
+`rnix wait <pid>` blocks until a process reaches a terminal state and then propagates its exit code, giving external tooling a Unix `waitpid`-style join point for any process — not only ones it spawned. An already-finished process returns immediately from history. A `--timeout` bounds the wait (exiting with code 124 if it elapses; the process keeps running), and `--json` emits a machine-readable result. A suspended process has not finished, so the wait continues until it is resumed and ends.
 
 See the [CLI Reference](/reference/cli) for full flags and output format.
 
@@ -105,53 +81,9 @@ This complements `rnix wait`: an outer script can spawn work with `--parent`, th
 
 ---
 
-## Three-Level Concurrency Model
-
-| Level | Primitive | Scheduling | Isolation | Use Case |
-|-------|-----------|------------|-----------|----------|
-| **Process** | `Spawn` | Preemptive (independent goroutine + context) | Own PID, CtxID, FD table | Independent tasks |
-| **Thread** | `SpawnThread` | Preemptive (own goroutine, shared parent ctx) | Shared parent context | Parallel subtasks |
-| **Coroutine** | `SpawnCoroutine` | Cooperative (yield/resume) | Shared parent context | Streaming, state machines |
-
-### Threads
-
-Threads share the parent process's context but run in their own goroutine:
-
-```go
-tid, err := proc.SpawnThread("Analyze security", func(t *Thread) {
-    // Runs in parallel, shares parent's CtxID
-    // Parent Kill cancels child thread's context
-})
-```
-
-- Derives context via `context.WithCancel(parentCtx)` — parent Kill cascades
-- Each thread has its own TID, state, and Done channel
-- `ClearThreads()` during reap cancels all and waits for completion
-
-### Coroutines
-
-Coroutines use cooperative scheduling with explicit yield/resume:
-
-```go
-coid, err := proc.SpawnCoroutine("Stream processor", func(co *Coroutine) {
-    for item := range items {
-        result := process(item)
-        co.Yield(result)  // Yield value and suspend
-    }
-})
-
-// Resume and get yielded value
-value, err := proc.ResumeCoroutine(coid)
-```
-
-- Channel-pair (`yieldCh`/`resumeCh`) for value passing
-- ClearCoroutines handles both blocking states (drain yieldCh, close resumeCh)
-
----
-
 ## Related Documentation
 
 - [Core Concepts](/guide/concepts) — Process model and VFS fundamentals
 - [Compose Orchestration](/guide/compose) — Multi-agent DAG workflows
 - [Architecture](/guide/architecture) — Kernel internals and process model
-- [Reference Manual](/reference/) — Complete IPC syscall signatures
+- [IPC Reference](/reference/ipc) — Protocol methods and message formats

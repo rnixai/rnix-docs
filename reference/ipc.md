@@ -8,17 +8,16 @@ Rnix uses a daemon architecture: a single background daemon holds the unique ker
 
 1. CLI command calls `EnsureDaemon()`
 2. Attempts to connect to the existing daemon and sends `ping`
-3. Connection failure -> clears stale socket file
-4. Starts a new daemon process (`rnix daemon --internal`, `setsid` independent process group)
-5. Polls for readiness (retries every 100ms, 3-second timeout)
-6. Returns the connected `*Client`
+3. On failure, starts a new daemon process (`rnix daemon --internal`, `setsid` independent session)
+4. Polls for readiness (retries every 100ms for 3 seconds; keeps waiting up to 60 seconds while the new process is still starting)
+5. Returns the connected `*Client`
 
 **Auto-stop (Idle Timeout):**
 
 - Default timeout: 60 seconds (`DefaultIdleTimeout`)
-- Stop condition: no active processes AND no active connections
+- Stop condition: no created, running or suspended processes, no active connections, and no scheduled cron jobs
 - Check interval: every 5 seconds (`idleCheckEvery`)
-- Timer is paused when processes are running or connections are active
+- The timer restarts whenever one of these conditions is not met
 
 **Manual Stop:**
 
@@ -26,19 +25,19 @@ Rnix uses a daemon architecture: a single background daemon holds the unique ker
 rnix daemon stop
 ```
 
-**Stale Socket Cleanup:**
+**Startup Files:**
 
-- Ping to existing socket times out -> delete old socket file -> start new daemon
-- Daemon writes PID to `rnix.pid` file at startup (for diagnostic purposes)
+- A socket file left behind by a daemon that crashed is removed by the next daemon when it starts
+- The daemon writes its PID to `rnix.pid` and its error output to `daemon-stderr.log`, both next to the socket (for diagnostic purposes)
 
 ### 5.2 Socket Path Rules
 
 Socket path is determined by the following priority:
 
 1. **`$XDG_RUNTIME_DIR/rnix/rnix.sock`** — e.g., `/run/user/1000/rnix/rnix.sock`
-2. **`/tmp/rnix-{uid}/rnix.sock`** — fallback (when `$XDG_RUNTIME_DIR` is not set)
+2. **`/tmp/rnix-{uid}/rnix.sock`** — fallback in the system temporary directory (when `$XDG_RUNTIME_DIR` is not set)
 
-Directory permissions: `0700` (accessible only by the current user).
+Directory permissions: `0700` (accessible only by the current user). The directory must belong to the current user.
 
 Tests can inject a custom path via the `SocketPathOverride` variable.
 
@@ -49,12 +48,12 @@ IPC communication uses the NDJSON (Newline Delimited JSON) format, one JSON obje
 **Request Format:**
 
 ```json
-{"method": "ping|spawn|list_procs|kill|attach_debug|shutdown", "payload": {...}}
+{"method": "list_steps", "payload": {"pid": 1}}
 ```
 
 | Field | Type | Description |
 |------|------|------|
-| `method` | `string` | Request method (see [5.4 Method Enum](#54-method-enum)) |
+| `method` | `string` | Request method (see [5.4 Method Enum](#_5-4-method-enum)) |
 | `payload` | `object` | Method-specific request parameters (optional) |
 
 **Response Format:**
@@ -70,30 +69,39 @@ IPC communication uses the NDJSON (Newline Delimited JSON) format, one JSON obje
 | `payload` | `object` | Method-specific response data (on success) |
 | `error` | `object` | Structured error information (on failure) |
 
+A request line may be at most 1 MiB. A malformed request, an unknown method or a line that is too long returns an `INVALID` error, and the connection is closed.
+
 ### 5.4 Method Enum
 
 | Method | Type | Payload Type | Description |
 |--------|------|-------------|------|
 | `ping` | Request-Response | — | Liveness check, returns version |
+| `daemon_status` | Request-Response | — | Daemon version, PID, start time and feature profile |
 | `spawn` | Streaming | `SpawnRequest` | Creates a process, streams progress events |
-| `list_procs` | Request-Response | — | Gets the list of all active processes |
-| `list_all_procs` | Request-Response | — | Gets the list of all processes including history |
+| `spawn_pipeline` | Streaming | `SpawnPipelineRequest` | Runs several agents as a pipeline |
+| `exec_script` | Streaming | `ExecScriptRequest` | Runs an AgentShell script |
+| `list_procs` | Request-Response | — | Gets the list of processes in the process table |
+| `list_all_procs` | Request-Response | `ListAllProcsRequest` | Gets the list of all processes including history; optional `offset` and `limit` |
+| `wait` | Request-Response | `WaitRequest` | Waits for a process to finish, returns its exit code |
 | `kill` | Request-Response | `KillRequest` | Sends a signal to a process |
 | `signal_tree` | Request-Response | `SignalTreeRequest` | Sends a signal to a process and all descendants |
-| `resume` | Request-Response | `ResumeRequest` | Resumes a suspended process from checkpoint |
-| `suspend` | Request-Response | `SuspendRequest` | Suspends a running process to a checkpoint |
+| `pause_subtree` | Request-Response | `PauseSubtreeRequest` | Suspends a process and its running descendants |
+| `resume_subtree` | Request-Response | `ResumeSubtreeRequest` | Continues a process and its suspended descendants |
+| `suspend` | Request-Response | `SuspendRequest` | Suspends a single running process |
+| `resume` | Request-Response | `ResumeRequest` | Resumes a suspended or finished process, or forks it |
 | `list_resumable` | Request-Response | — | Lists processes that can be resumed from on-disk history |
 | `compact` | Request-Response | `CompactRequest` | Manually compacts a process's context |
 | `answer_user` | Request-Response | `AnswerUserRequest` | Delivers a user's answer to a pending `ask_user` prompt |
 | `list_events` | Request-Response | `ListEventsRequest` | Lists events for a process (from disk for dead processes) |
 | `attach_debug` | Streaming | `AttachDebugRequest` | Subscribes to a SyscallEvent stream |
-| `get_step_detail` | Request-Response | `StepDetailRequest` | Retrieves a single step record |
+| `attach_log` | Streaming | `AttachLogRequest` | Subscribes to a process's reasoning log |
+| `get_step_detail` | Request-Response | `GetStepDetailRequest` | Retrieves a single step record |
 | `list_steps` | Request-Response | `ListStepsRequest` | Lists all step summaries for a process |
-| `get_raw_capture` | Request-Response | `RawCaptureRequest` | Retrieves the raw LLM request/response capture for a step |
-| `get_proc_detail` | Request-Response | `ProcDetailRequest` | Gets detailed process information |
+| `get_raw_capture` | Request-Response | `GetRawCaptureRequest` | Retrieves raw LLM request/response captures; streams them when `stream` is true |
+| `get_proc_detail` | Request-Response | `GetProcDetailRequest` | Gets detailed process information |
 | `shutdown` | Request-Response | — | Gracefully shuts down the daemon |
 
-There are additional intent / trace / mcp / gc and other operational methods — for the complete enum see `ipc/protocol.go` (the `Method` constants).
+There are additional intent / trace / mcp / gdb / record / gc and other operational methods — for the complete enum see `ipc/protocol.go` (the `Method` constants).
 
 **SpawnRequest:**
 
@@ -106,6 +114,8 @@ There are additional intent / trace / mcp / gc and other operational methods —
 ```json
 {"pid": 1, "signal": 1}
 ```
+
+`signal` defaults to SIGTERM (1) if omitted. `uuid` can be used instead of `pid`.
 
 **SignalTreeRequest:**
 
@@ -121,7 +131,7 @@ There are additional intent / trace / mcp / gc and other operational methods —
 {"uuid": "01912345-6789-7abc-..."}
 ```
 
-Resumes a suspended process from its checkpoint. Response: `{"pid": 5, "uuid": "...", "resumed_from_step": 3}`.
+Optional fields: `fork` (continue as a new process with a new UUID), `from_step` (go back to an earlier step), `new_input` (extra instructions). Response: `{"pid": 5, "uuid": "...", "resumed_from_step": 3}`, plus `warning` when there is something the user should know.
 
 **AttachDebugRequest:**
 
@@ -129,45 +139,58 @@ Resumes a suspended process from its checkpoint. Response: `{"pid": 5, "uuid": "
 {"pid": 1}
 ```
 
+`uuid` can be used instead of `pid`.
+
 **PingResponse:**
 
 ```json
-{"version": "0.15.0"}
+{"version": "0.20.0"}
 ```
 
 The `version` field reflects the running daemon's build version (the value shown here is illustrative).
 
 ### 5.5 StreamEvent Streaming Protocol
 
-Streaming methods (`spawn`, `attach_debug`) push events line by line using `StreamEvent`:
+Streaming methods (such as `spawn` and `attach_debug`) push events line by line using `StreamEvent`:
 
 ```json
-{"type": "progress|complete|error|syscall_event|eof", "payload": {...}}
+{"type": "progress", "payload": {...}}
 ```
 
 **StreamEventType Enum:**
 
 | Type | Description | Use Case |
 |------|------|---------|
-| `progress` | Reasoning step progress | spawn stream |
-| `complete` | Process completed | spawn stream |
-| `error` | Error | spawn stream |
+| `progress` | Progress of the process | spawn stream |
+| `complete` | Process completed or suspended itself | spawn stream |
+| `error` | The request failed; payload is `{"code", "message"}` | All streams |
+| `ask_user` | The agent asks a question; answer with `answer_user` | spawn stream |
 | `syscall_event` | SyscallEvent | attach_debug stream |
-| `eof` | End-of-stream marker | attach_debug stream |
+| `log_entry` | Reasoning log entry | attach_log stream |
+| `raw_capture` | Raw LLM request/response | get_raw_capture with `stream` |
+| `eof` | End-of-stream marker | attach_debug, attach_log and get_raw_capture streams |
+
+Intent execution and gdb sessions use their own types with the `intent_` and `gdb_` prefixes.
 
 **ProgressPayload Structure (spawn stream):**
 
 | Field | Type | Event | Description |
 |------|------|------|------|
-| `event` | `string` | All | `"spawn"`, `"step"`, `"complete"`, `"error"` |
+| `event` | `string` | All | `"spawn"`, `"step"`, `"step_complete"`, `"thinking"`, `"stem_diff"`, `"complete"`, `"error"` |
 | `pid` | `PID` | All | Process ID |
 | `intent` | `string` | spawn | User intent |
 | `provider` | `string` | spawn | Resolved LLM provider name |
 | `model` | `string` | spawn | Resolved model name |
-| `step` | `int` | step | Current step count |
-| `total` | `int` | step | Maximum step count |
+| `uuid` | `string` | spawn | Process UUID |
+| `step` | `int` | step, step_complete, thinking | Current step count |
+| `total` | `int` | step | Maximum step count (omitted when there is no limit) |
+| `action` | `string` | step_complete | Action type of the step |
+| `summary` | `string` | step_complete | Short summary of the step |
+| `has_error` | `bool` | step_complete | Whether the step failed |
+| `duration_ms` | `float64` | step_complete | Duration of the step (milliseconds) |
+| `thinking_text` | `string` | thinking | Thinking text |
 | `result` | `string` | complete | Final result |
-| `exit_code` | `int` | complete | Exit code |
+| `exit_code` | `int` | complete | Exit code (omitted when 0) |
 | `exit_reason` | `string` | complete | Exit reason |
 | `tokens_used` | `int` | complete | Token consumption |
 | `error_message` | `string` | error | Error message |
@@ -183,21 +206,22 @@ Streaming methods (`spawn`, `attach_debug`) push events line by line using `Stre
 | `result` | `any` | Return value |
 | `error` | `string` | Error message |
 | `duration_ms` | `float64` | Execution duration (milliseconds) |
+| `trace_id` / `span_id` | `string` | Trace the event belongs to (omitted if there is none) |
 
 ### 5.6 Connection Reuse Semantics
 
 The IPC Server uses a request-loop connection model:
 
-**Non-streaming Methods (`ping`, `list_procs`, `kill`):**
+**Most methods (such as `ping`, `list_procs`, `kill`):**
 
 - After sending the Response, continues waiting for the next Request on the same connection
 - Clients can send multiple requests on a single connection
 - Use case: `EnsureDaemon()`'s `ping` liveness check shares the connection with subsequent operations
 
-**Streaming Methods (`spawn`, `attach_debug`):**
+**Methods that take over the connection (`spawn`, `spawn_pipeline`, `exec_script`, `attach_debug`, `attach_log`, `attach_gdb`, `apply_intent`, `resume_watch`, `wait`):**
 
-- The handler takes over the connection for streaming transmission
-- After the stream ends, the handler returns and the connection is closed
+- The handler takes over the connection until the stream or the wait ends
+- Afterwards the handler returns and the connection is closed
 - No new requests are accepted on the same connection
 
 **`shutdown` Method:**
@@ -209,43 +233,15 @@ The IPC Server uses a request-loop connection model:
 ```
 Client → Server:  {"method":"spawn","payload":{"intent":"Analyze code","agent":"code-analyst"}}
 
-Server → Client:  {"ok":true,"payload":{"pid":1}}
-Server → Client:  {"type":"progress","payload":{"event":"spawn","pid":1,"intent":"Analyze code"}}
-Server → Client:  {"type":"progress","payload":{"event":"step","pid":1,"step":1,"total":10}}
-Server → Client:  {"type":"progress","payload":{"event":"step","pid":1,"step":2,"total":10}}
-Server → Client:  {"type":"complete","payload":{"event":"complete","pid":1,"result":"Analysis results...","exit_code":0,"tokens_used":1234}}
+Server → Client:  {"ok":true,"payload":{"pid":1,"uuid":"01912345-..."}}
+Server → Client:  {"type":"progress","payload":{"event":"spawn","pid":1,"intent":"Analyze code","provider":"claude",...}}
+Server → Client:  {"type":"progress","payload":{"event":"step","pid":1,"step":1}}
+Server → Client:  {"type":"progress","payload":{"event":"step_complete","pid":1,"step":1,"action":"tool_call",...}}
+Server → Client:  {"type":"progress","payload":{"event":"step","pid":1,"step":2}}
+Server → Client:  {"type":"complete","payload":{"event":"complete","pid":1,"result":"Analysis result...","exit_reason":"completed","tokens_used":1234}}
 
-（Connection closed; IPC Server automatically calls kern.Reap(pid) to clean up the Zombie process）
+(Connection closes; the IPC server reaps the Zombie process)
 ```
-
-### 5.9 ProcInfoWire Pause Fields
-
-The `ProcInfoWire` struct (used for IPC serialization of process info in `list_procs` and `list_all_procs`) includes pause state fields:
-
-| Field | Type | JSON | Description |
-|-------|------|------|-------------|
-| `is_paused` | `bool` | `"is_paused,omitempty"` | Whether the process is currently paused |
-| `paused_at_ms` | `int64` | `"paused_at_ms,omitempty"` | Unix millisecond timestamp when pause started (0 if not paused) |
-
-These fields enable clients (CLI, dashboard) to display pause state and compute frozen elapsed time without additional round-trips.
-
-### 5.10 ProcInfoWire Accounting and Recovery Fields
-
-Fields added in 0.12–0.15 (all `omitempty`; older daemons omit them and clients read zero values):
-
-| JSON | Type | Description |
-|------|------|-------------|
-| `cum_input_tokens` | `int` | Lifetime input tokens (persisted, restored on resume) |
-| `cum_cached_input_tokens` | `int` | Lifetime cache-read input tokens |
-| `cum_cache_creation_input_tokens` | `int` | Lifetime cache-write input tokens |
-| `cum_output_tokens` | `int` | Lifetime output tokens |
-| `suspend_reason` | `string` | Why the process is suspended, e.g. `quota_exhausted`, `loop_detected`, `context_full` |
-| `resume_at_ms` | `int64` | For a quota suspension: when the server-declared window resets and the process auto-resumes (`0` = manual resume only) |
-| `exit_reason` / `exit_code` / `exit_code_set` | `string` / `int` / `bool` | Why and how a finished process ended |
-| `result_partial` | `bool` | The result is partial (interrupted run); route on this instead of the `[partial]` text prefix |
-| `compact_latched` | `bool` | Automatic compaction is paused after a failure; cleared by a successful manual compaction or resume |
-| `thinking_binding_drop` | `bool` | Claude thinking-block recovery mode is active (persisted across resume) |
-| `usage_provenance` | `string` | Where the token usage came from (provider-reported or estimated) |
 
 ### 5.8 AttachDebug Streaming Protocol Example
 
@@ -255,12 +251,44 @@ Client → Server:  {"method":"attach_debug","payload":{"pid":1}}
 Server → Client:  {"ok":true}
 Server → Client:  {"type":"syscall_event","payload":{"timestamp_ms":13,"pid":1,"syscall":"Open","args":{"flags":2,"path":"/dev/llm/claude"},"result":3,"duration_ms":1.0}}
 Server → Client:  {"type":"syscall_event","payload":{"timestamp_ms":14,"pid":1,"syscall":"Write","args":{"fd":3,"size":1234},"duration_ms":5200.0}}
-Server → Client:  {"type":"syscall_event","payload":{"timestamp_ms":5214,"pid":1,"syscall":"Read","args":{"fd":3,"length":65536},"result":892,"duration_ms":2.0}}
+Server → Client:  {"type":"syscall_event","payload":{"timestamp_ms":5214,"pid":1,"syscall":"Read","args":{"fd":3,"length":1048576},"result":892,"duration_ms":2.0}}
 ...
 Server → Client:  {"type":"eof"}
 
-（Process exits → DebugChan closed → range loop ends → sends eof → connection closed）
+(Process exits → DebugChan closed → sends eof → connection closed)
 ```
+
+For a process that has already finished, the recorded events are streamed instead.
+
+### 5.9 ProcInfoWire Pause Fields
+
+The `ProcInfoWire` struct (used in `list_procs` and `list_all_procs` to serialize process information) includes pause state fields:
+
+| JSON | Type | Description |
+|------|------|-------------|
+| `is_paused` | `bool` | Whether the process is suspended |
+| `paused_at_ms` | `int64` | Unix millisecond timestamp when the suspension started (omitted if not suspended) |
+| `paused_total_ms` | `int64` | Total time spent suspended before that (milliseconds) |
+
+These fields let clients (CLI, dashboard) show the pause state and compute elapsed time without the suspended periods.
+
+### 5.10 ProcInfoWire Accounting and Recovery Fields
+
+These fields are omitted when they are empty or zero:
+
+| JSON | Type | Description |
+|------|------|-------------|
+| `cum_input_tokens` | `int` | Lifetime input tokens (persisted, restored on resume) |
+| `cum_cached_input_tokens` | `int` | Lifetime cache-read input tokens |
+| `cum_cache_creation_input_tokens` | `int` | Lifetime cache-write input tokens |
+| `cum_output_tokens` | `int` | Lifetime output tokens |
+| `suspend_reason` | `string` | Why the process is suspended, e.g. `user_paused`, `quota_exhausted`, `context_full` |
+| `resume_at_ms` | `int64` | For a quota suspension: when the server-declared window resets and the process auto-resumes (absent = manual resume only) |
+| `exit_reason` / `exit_code` / `exit_code_set` | `string` / `int` / `bool` | Why and how a finished process ended; `exit_code` is only meaningful when `exit_code_set` is true |
+| `result_partial` | `bool` | The result is partial (interrupted run); route on this instead of the `[partial]` text prefix |
+| `compact_latched` | `bool` | Automatic compaction is paused after a failure; cleared by a successful manual compaction or resume |
+| `thinking_binding_drop` | `bool` | Claude thinking-block recovery mode is active (persisted across resume) |
+| `usage_provenance` | `string` | Where the token usage came from: `api_response` (API response) or `cli_stream` (CLI output) |
 
 ---
 
